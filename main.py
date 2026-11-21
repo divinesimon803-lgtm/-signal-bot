@@ -5,11 +5,11 @@ import logging
 import os
 import time
 from threading import Thread
+
+from flask import Flask, jsonify
 import pandas as pd
 import requests
 import ta
-import yfinance as yf
-from flask import Flask, jsonify
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
     ApplicationBuilder,
@@ -18,8 +18,8 @@ from telegram.ext import (
     ContextTypes,
 )
 from telegram.request import HTTPXRequest
+import yfinance as yf
 
-# Configure logging
 logging.basicConfig(
     format="%(asctime)s - %(levelname)s - %(message)s", level=logging.INFO
 )
@@ -31,11 +31,10 @@ TELEGRAM_CHANNEL_ID = os.getenv("TELEGRAM_CHANNEL_ID", TELEGRAM_CHAT_ID)
 
 if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID or not BOT_PASSCODE:
   logging.warning(
-      "Warning: Missing one or more environment variables (TELEGRAM_TOKEN,"
+      "Missing required environment variables (TELEGRAM_TOKEN,"
       " TELEGRAM_CHAT_ID, BOT_PASSCODE)."
   )
 
-# Asset Universes (Tier 1: 4 Majors & Tier 2: BTC)
 TIER1 = {
     "EURUSD=X": "EURUSD",
     "GBPUSD=X": "GBPUSD",
@@ -51,8 +50,10 @@ MAP = {
     "BTCUSD": "BTC-USD",
 }
 
-# State variables
+# Persistent & runtime state
 balance = 20.0
+sweep_base = 20.0
+last_alerted_target = 0.0
 bot_active = True
 day_start = 20.0
 today = datetime.datetime.now(datetime.timezone.utc).date()
@@ -66,26 +67,28 @@ per_losses = {
 halted = {}
 firm_halted = False
 firm_reason = ""
-milestone_sent = False
 last_signals = {}
-active_trades = {}  # Tracks ongoing trades for break-even & trailing management
+active_trades = {}
 authorized = set()
 history = []
 
 
 def load():
-  global history, balance, day_start, per_losses, halted
+  global history, balance, sweep_base, last_alerted_target, day_start, per_losses, halted, active_trades
   if os.path.exists("history.json"):
     try:
       with open("history.json", "r") as f:
         d = json.load(f)
         history = d.get("history", [])
         balance = float(d.get("balance", 20.0))
+        sweep_base = float(d.get("sweep_base", balance))
+        last_alerted_target = float(d.get("last_alerted_target", 0.0))
         day_start = float(d.get("day_start", balance))
         per_losses = d.get("per_losses", per_losses)
         halted = d.get("halted", {})
+        active_trades = d.get("active_trades", {})
     except Exception as e:
-      logging.error(f"Error loading history.json: {e}")
+      logging.error(f"Load error: {e}")
 
 
 def save():
@@ -95,14 +98,18 @@ def save():
           {
               "history": history,
               "balance": balance,
+              "sweep_base": sweep_base,
+              "last_alerted_target": last_alerted_target,
               "day_start": day_start,
               "per_losses": per_losses,
               "halted": halted,
+              "active_trades": active_trades,
           },
           f,
+          indent=2,
       )
   except Exception as e:
-    logging.error(f"Error saving history.json: {e}")
+    logging.error(f"Save error: {e}")
 
 
 load()
@@ -127,24 +134,33 @@ def check_firm():
   new_day()
   if balance <= day_start * 0.95:
     firm_halted = True
-    firm_reason = "FIRM KILL: -5% DAILY DRAWDOWN"
+    firm_reason = "Daily -5% drawdown limit reached"
     bot_active = False
+    save()
     return True
   return False
 
 
-def check_milestone():
-  global milestone_sent
-  if balance >= 80.0 and not milestone_sent:
-    milestone_sent = True
-    return True
-  return False
+def get_sweep_alert():
+  """3x Expansion Rule: Target = 3x post-sweep baseline.
+
+  Sweep 1/3 profit, retain 2/3 capital.
+  """
+  global last_alerted_target
+  target = round(sweep_base * 3.0, 2)
+  if balance >= target and target > last_alerted_target:
+    last_alerted_target = target
+    sweep_amt = round(balance / 3.0, 2)
+    retain_amt = round(balance - sweep_amt, 2)
+    save()
+    return target, sweep_amt, retain_amt
+  return None
 
 
 def record(ticker, outcome, pnl):
   global balance
   new_day()
-  balance += pnl
+  balance = round(balance + pnl, 2)
   if outcome == "WIN":
     per_losses[ticker] = 0
   else:
@@ -175,7 +191,11 @@ def calc_lot(ticker, sl_dist):
 def fetch(ticker, interval="15m", period="10d"):
   try:
     df = yf.download(
-        tickers=ticker, period=period, interval=interval, progress=False, timeout=15
+        tickers=ticker,
+        period=period,
+        interval=interval,
+        progress=False,
+        timeout=15,
     )
     if df is None or df.empty:
       return None
@@ -194,14 +214,14 @@ def fetch(ticker, interval="15m", period="10d"):
     df["sma200"] = ta.trend.sma_indicator(close, window=200)
     try:
       df["adx"] = ta.trend.adx(high, low, close, window=14)
-    except:
+    except Exception:
       df["adx"] = 15
     df["z_score"] = (close - close.rolling(50).mean()) / close.rolling(
         50
     ).std()
     return df
   except Exception as e:
-    logging.error(f"Fetch error for {ticker}: {e}")
+    logging.error(f"Fetch error ({ticker}): {e}")
     return None
 
 
@@ -217,17 +237,12 @@ def get_signal(ticker):
   sma50 = float(c["sma50"]) if pd.notna(c["sma50"]) else close_p
   sma200 = float(c["sma200"]) if pd.notna(c["sma200"]) else close_p
   adx = float(c["adx"]) if pd.notna(c["adx"]) else 15
-  candle = pd.to_datetime(df15.index[-2])
+  candle = str(pd.to_datetime(df15.index[-2]))
 
-  sig = None
-  if z < -2.0:
-    sig = "BUY"
-  elif z > 2.0:
-    sig = "SELL"
+  sig = "BUY" if z < -2.0 else ("SELL" if z > 2.0 else None)
   if not sig:
     return None
 
-  # Regime Recognition Filter (Step 8)
   if adx > 25:
     return None
   if sig == "SELL" and close_p > sma200 and sma50 > sma200:
@@ -245,7 +260,6 @@ def get_signal(ticker):
     if sig == "SELL" and hclose > hsma200 and hz < -1.0:
       return None
 
-  # Dynamic ATR Volatility Sizing & Break-Even Offset (Step 7 & 13)
   if ticker == "JPY=X":
     entry = round(close_p, 2)
     sl_dist = atr * 1.5
@@ -292,7 +306,6 @@ def get_signal(ticker):
   }
 
 
-# Flask Web Server for Render Health checks
 flask_app = Flask(__name__)
 
 
@@ -301,8 +314,10 @@ flask_app = Flask(__name__)
 def health():
   return (
       jsonify({
-          "status": "ACTIVE" if bot_active else "PAUSED",
+          "status": "ACTIVE" if bot_active and not firm_halted else "PAUSED",
           "balance": balance,
+          "sweep_base": sweep_base,
+          "next_sweep_target": round(sweep_base * 3.0, 2),
           "firm_halted": firm_halted,
           "halted": list(halted.keys()),
           "code": 200,
@@ -318,7 +333,7 @@ def ping_loop():
   while True:
     try:
       requests.get(url, timeout=10)
-    except:
+    except Exception:
       pass
     time.sleep(300)
 
@@ -329,7 +344,6 @@ def run_flask():
   )
 
 
-# Telegram Bot Handlers
 async def btn_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
   q = update.callback_query
   await q.answer()
@@ -338,35 +352,38 @@ async def btn_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         chat_id=TELEGRAM_CHANNEL_ID, text=q.message.text, parse_mode="Markdown"
     )
     await q.edit_message_reply_markup(reply_markup=None)
-    await q.message.reply_text("✅ Published to Channel.", parse_mode="Markdown")
+    await q.message.reply_text("Posted to channel.", parse_mode="Markdown")
 
 
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
   if context.args and context.args[0] == BOT_PASSCODE:
     authorized.add(update.effective_user.id)
-    tier = "Tier 1 Forex (4 Majors)" if balance < 100 else "Tier 2 + BTC"
+    tier = "Tier 1 (4 Majors)" if balance < 100 else "Tier 2 (+BTCUSD)"
     await update.message.reply_text(
-        f"🔓 **Aura Quantum Sandbox Active**\nBalance:"
-        f" `${balance:.2f}`\nUniverse: `{tier}`\nTF: `M15 +"
-        f" H1`\nKill: `Per-Asset 5 Losses / Firm -5%`\nRisk: `1%`",
+        f"🔓 *Aura Quantum Ready*\n"
+        f"Bal: `${balance:.2f}` | Base: `${sweep_base:.2f}` | Next 3x:"
+        f" `${sweep_base * 3:.2f}`\n"
+        f"Tier: `{tier}` | Risk: `1%`",
         parse_mode="Markdown",
     )
   else:
     await update.message.reply_text(
-        "🔒 Access Denied. Use `/start [PASSCODE]`", parse_mode="Markdown"
+        "🔒 Use `/start [PASSCODE]`", parse_mode="Markdown"
     )
 
 
 async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
   if update.effective_user.id not in authorized:
     return
+  state = "PAUSED" if not bot_active or firm_halted else "ACTIVE"
   halted_s = ", ".join(halted.keys()) if halted else "None"
-  per = " | ".join([f"{k}:{v}/5" for k, v in per_losses.items() if k in TIER1])
+  per = " | ".join(
+      [f"{TIER1[k]}:{v}/5" for k, v in per_losses.items() if k in TIER1]
+  )
   await update.message.reply_text(
-      f"📊 **Status:** `{'PAUSED' if not bot_active or firm_halted else 'ACTIVE'}`\nBalance:"
-      f" `${balance:.2f}` | Day Start: `${day_start:.2f}`\nPer-Asset:"
-      f" `{per}`\nHalted: `{halted_s}`\nFirm: `{firm_reason or 'ARMED'}`\nTF:"
-      f" `M15 + H1` | **BE & Trailing Monitor:** `ACTIVE`",
+      f"📊 *{state}* | Bal: `${balance:.2f}` | Day: `${day_start:.2f}`\n"
+      f"Sweep Base: `${sweep_base:.2f}` -> Target: `${sweep_base * 3:.2f}`\n"
+      f"Losses: `{per}` | Halted: `{halted_s}`",
       parse_mode="Markdown",
   )
 
@@ -376,7 +393,7 @@ async def off_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
   if update.effective_user.id not in authorized:
     return
   bot_active = False
-  await update.message.reply_text("🔴 Bot Paused.", parse_mode="Markdown")
+  await update.message.reply_text("⏸ Bot paused.", parse_mode="Markdown")
 
 
 async def on_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -385,49 +402,103 @@ async def on_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     return
   if firm_halted:
     await update.message.reply_text(
-        f"⚠️ Firm Halt: {firm_reason}\nUse `/reset`", parse_mode="Markdown"
+        f"⚠️ {firm_reason}. Use `/reset`.", parse_mode="Markdown"
     )
     return
   bot_active = True
-  await update.message.reply_text("🟢 Bot Resumed.", parse_mode="Markdown")
+  await update.message.reply_text("▶️ Bot active.", parse_mode="Markdown")
 
 
 async def reset_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-  global bot_active, firm_halted, firm_reason, halted, per_losses, day_start, active_trades
+  global bot_active, firm_halted, firm_reason, halted, per_losses, day_start, active_trades, last_alerted_target
   if update.effective_user.id not in authorized:
     return
   firm_halted = False
   firm_reason = ""
   halted = {}
   active_trades = {}
+  last_alerted_target = 0.0
   for k in per_losses:
     per_losses[k] = 0
   day_start = balance
   bot_active = True
   save()
   await update.message.reply_text(
-      "🔄 System Reset Complete. Counters & active trades cleared.",
+      f"🔄 Reset complete. Bal: `${balance:.2f}` | Base: `${sweep_base:.2f}`.",
       parse_mode="Markdown",
   )
 
 
 async def balance_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-  global balance
+  global balance, sweep_base, last_alerted_target
   if update.effective_user.id not in authorized:
     return
   if context.args:
     try:
-      balance = float(context.args[0])
+      new_bal = round(float(context.args[0]), 2)
+      balance = new_bal
+      if len(context.args) >= 2:
+        sweep_base = round(float(context.args[1]), 2)
+      else:
+        sweep_base = new_bal
+      last_alerted_target = 0.0
       save()
       await update.message.reply_text(
-          f"✅ Balance updated to: `${balance:.2f}`", parse_mode="Markdown"
+          f"💰 Bal: `${balance:.2f}` | Sweep Base: `${sweep_base:.2f}` | Next"
+          f" 3x: `${sweep_base * 3:.2f}`",
+          parse_mode="Markdown",
       )
-    except:
-      await update.message.reply_text("Use: `/balance 20.00`", parse_mode="Markdown")
+    except Exception:
+      await update.message.reply_text(
+          "Use: `/balance 40.00` (optional 2nd arg sets sweep base)",
+          parse_mode="Markdown",
+      )
   else:
     await update.message.reply_text(
-        f"💰 Current Balance: `${balance:.2f}`", parse_mode="Markdown"
+        f"💰 Bal: `${balance:.2f}` | Base: `${sweep_base:.2f}` | Next 3x:"
+        f" `${sweep_base * 3:.2f}`",
+        parse_mode="Markdown",
     )
+
+
+async def sweep_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+  """Confirm a profit sweep: `/sweep 20.00` deducts swept cash from balance
+
+  and sets the remaining balance as the new 3x compounding baseline.
+  """
+  global balance, sweep_base, last_alerted_target
+  if update.effective_user.id not in authorized:
+    return
+  if not context.args:
+    await update.message.reply_text(
+        "Use: `/sweep 20.00` after withdrawing profit.", parse_mode="Markdown"
+    )
+    return
+  try:
+    swept = round(float(context.args[0]), 2)
+    if swept <= 0 or swept >= balance:
+      await update.message.reply_text(
+          "Sweep amount must be greater than 0 and less than current balance.",
+          parse_mode="Markdown",
+      )
+      return
+    balance = round(balance - swept, 2)
+    sweep_base = balance
+    last_alerted_target = 0.0
+    history.append({
+        "type": "SWEEP",
+        "swept": swept,
+        "new_base": sweep_base,
+        "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    })
+    save()
+    await update.message.reply_text(
+        f"✅ Swept `${swept:.2f}` | Retained Base: `${sweep_base:.2f}` | Next"
+        f" 3x Target: `${sweep_base * 3:.2f}`",
+        parse_mode="Markdown",
+    )
+  except Exception as e:
+    await update.message.reply_text(f"Error: {e}", parse_mode="Markdown")
 
 
 async def clear_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -435,8 +506,6 @@ async def clear_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     return
   args = context.args
   ticker = "EURUSD=X"
-  outcome = None
-  pnl = 0
   try:
     if len(args) >= 3 and args[0].upper() in MAP:
       ticker = MAP[args[0].upper()]
@@ -447,40 +516,42 @@ async def clear_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
       pnl = float(args[1])
     else:
       await update.message.reply_text(
-          "Use: `/clear EURUSD LOSS 0.20`", parse_mode="Markdown"
+          "Use: `/clear EURUSD WIN 0.40` or `/clear EURUSD LOSS -0.20`",
+          parse_mode="Markdown",
       )
       return
-    cnt = record(ticker, outcome, pnl)
+
+    signed_pnl = -abs(pnl) if outcome == "LOSS" else abs(pnl)
+    cnt = record(ticker, outcome, signed_pnl)
     if ticker in active_trades:
       del active_trades[ticker]
     history.append({
         "ticker": ticker,
         "outcome": outcome,
-        "pnl": pnl,
+        "pnl": signed_pnl,
         "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
     })
     save()
+
+    label = MAP_REV = {v: k for k, v in MAP.items()}.get(ticker, ticker)
     msg = (
-        f"🧹 Logged: `{ticker} {outcome}` ${pnl:.2f} | Bal: `${balance:.2f}` |"
-        f" Losses: {cnt}/5"
+        f"📝 *{label}* `{outcome}` (`{signed_pnl:+.2f}`) | Bal:"
+        f" `${balance:.2f}` | Losses: `{cnt}/5`"
     )
     if ticker in halted:
-      msg += (
-          f"\n🚨 PER-ASSET HALT: {ticker} halted (5 losses). Others still"
-          " trading."
-      )
+      msg += f"\n🛑 *{label}* halted (5 losses)."
     if firm_halted:
-      msg += f"\n🚨 FIRM KILL: {firm_reason}"
-    if check_milestone():
+      msg += f"\n🛑 *{firm_reason}*."
+    alert = get_sweep_alert()
+    if alert:
+      target, sweep_amt, retain_amt = alert
       msg += (
-          "\n🏆 MILESTONE $80 (300% NET): HALT & SWEEP $30 PROFIT. RETAIN $50 TO"
-          " COMPOUND."
+          f"\n💎 *3X TARGET `${target:.2f}` HIT* — Sweep `${sweep_amt:.2f}`,"
+          f" retain `${retain_amt:.2f}`. Run `/sweep {sweep_amt:.2f}`."
       )
     await update.message.reply_text(msg, parse_mode="Markdown")
   except Exception as e:
-    await update.message.reply_text(
-        f"Error parsing clear command: {e}", parse_mode="Markdown"
-    )
+    await update.message.reply_text(f"Error: {e}", parse_mode="Markdown")
 
 
 async def heartbeat(app):
@@ -490,19 +561,14 @@ async def heartbeat(app):
       await app.bot.send_message(
           chat_id=list(authorized)[0],
           text=(
-              f"💓 Heartbeat | Bal: `${balance:.2f}` | Active Trades:"
-              f" `{list(active_trades.keys())}` | Halted:"
-              f" `{list(halted.keys())}`"
+              f"💓 Bal: `${balance:.2f}` | Base: `${sweep_base:.2f}` -> 3x:"
+              f" `${sweep_base * 3:.2f}` | Active: `{len(active_trades)}`"
           ),
           parse_mode="Markdown",
       )
 
 
 async def trade_monitor_loop(app):
-  """Background loop that monitors active trades per asset,
-
-  triggers Break-Even alerts (+15 pips), and ratchets trailing stop-losses.
-  """
   while True:
     try:
       if not bot_active or firm_halted or not authorized:
@@ -510,6 +576,8 @@ async def trade_monitor_loop(app):
         continue
 
       target = list(authorized)[0]
+      changed = False
+
       for ticker, trade in list(active_trades.items()):
         df = fetch(ticker, interval="15m", period="1d")
         if df is None or df.empty:
@@ -519,77 +587,61 @@ async def trade_monitor_loop(app):
         entry = trade["entry"]
         tp = trade["tp"]
         be_offset = trade["be_offset"]
+        pip_size = 0.01 if ticker == "JPY=X" else 0.0001
+        decimals = 2 if ticker == "JPY=X" else 4
 
-        # Calculate current profit in pips / price distance
         if sig == "BUY":
-          pips_diff = (current_price - entry) / (
-              0.01 if ticker == "JPY=X" else 0.0001
-          )
-          # Check Break-Even Alert (+15 pips)
-          if not trade["be_alerted"] and pips_diff >= 15.0:
+          pips_diff = (current_price - entry) / pip_size
+          if not trade.get("be_alerted") and pips_diff >= 15.0:
             trade["be_alerted"] = True
-            be_price = entry + be_offset
+            be_price = round(entry + be_offset, decimals)
+            changed = True
             await app.bot.send_message(
                 chat_id=target,
                 text=(
-                    f"🛡️ **BREAK-EVEN ALERT**\nAsset:"
-                    f" `{trade['label']}`\nProfit reached `+15 pips`!\n👉 Move"
-                    f" your SL to Entry/Break-Even: `{be_price}`"
+                    f"🛡 *{trade['label']}* +15 pips — Move SL to `{be_price}`."
                 ),
                 parse_mode="Markdown",
             )
-          # Trailing Profit Lock: ratchet SL up as price moves toward TP
           if current_price > trade["current_sl"] + (be_offset * 2):
-            new_sl = round(
-                trade["current_sl"] + be_offset, 4 if ticker != "JPY=X" else 2
-            )
+            new_sl = round(trade["current_sl"] + be_offset, decimals)
             if new_sl < tp:
               trade["current_sl"] = new_sl
+              changed = True
               await app.bot.send_message(
                   chat_id=target,
-                  text=(
-                      f"🔒 **TRAILING LOCK UPDATE**\nAsset:"
-                      f" `{trade['label']}`\nPrice advancing toward TP.\n👉"
-                      f" Ratchet SL to: `{new_sl}`"
-                  ),
+                  text=f"🔒 *{trade['label']}* Trail SL -> `{new_sl}`.",
                   parse_mode="Markdown",
               )
 
         elif sig == "SELL":
-          pips_diff = (entry - current_price) / (
-              0.01 if ticker == "JPY=X" else 0.0001
-          )
-          # Check Break-Even Alert (+15 pips)
-          if not trade["be_alerted"] and pips_diff >= 15.0:
+          pips_diff = (entry - current_price) / pip_size
+          if not trade.get("be_alerted") and pips_diff >= 15.0:
             trade["be_alerted"] = True
-            be_price = entry - be_offset
+            be_price = round(entry - be_offset, decimals)
+            changed = True
             await app.bot.send_message(
                 chat_id=target,
                 text=(
-                    f"🛡️ **BREAK-EVEN ALERT**\nAsset:"
-                    f" `{trade['label']}`\nProfit reached `+15 pips`!\n👉 Move"
-                    f" your SL to Entry/Break-Even: `{be_price}`"
+                    f"🛡 *{trade['label']}* +15 pips — Move SL to `{be_price}`."
                 ),
                 parse_mode="Markdown",
             )
-          # Trailing Profit Lock: ratchet SL down as price moves toward TP
           if current_price < trade["current_sl"] - (be_offset * 2):
-            new_sl = round(
-                trade["current_sl"] - be_offset, 4 if ticker != "JPY=X" else 2
-            )
+            new_sl = round(trade["current_sl"] - be_offset, decimals)
             if new_sl > tp:
               trade["current_sl"] = new_sl
+              changed = True
               await app.bot.send_message(
                   chat_id=target,
-                  text=(
-                      f"🔒 **TRAILING LOCK UPDATE**\nAsset:"
-                      f" `{trade['label']}`\nPrice advancing toward TP.\n👉"
-                      f" Ratchet SL to: `{new_sl}`"
-                  ),
+                  text=f"🔒 *{trade['label']}* Trail SL -> `{new_sl}`.",
                   parse_mode="Markdown",
               )
+
+      if changed:
+        save()
     except Exception as e:
-      logging.error(f"Trade monitor error: {e}")
+      logging.error(f"Monitor error: {e}")
     await asyncio.sleep(20)
 
 
@@ -600,32 +652,35 @@ async def signal_loop(app):
         await asyncio.sleep(10)
         continue
       new_day()
-      if check_milestone() and authorized:
+      alert = get_sweep_alert()
+      if alert and authorized:
+        target, sweep_amt, retain_amt = alert
         await app.bot.send_message(
             chat_id=list(authorized)[0],
             text=(
-                "🏆 **MILESTONE $80 (300% NET PROFIT)**\nHALT & SWEEP $30 PROFIT"
-                " TO SECURE. Retain $50 to compound."
+                f"💎 *3X TARGET `${target:.2f}` HIT* — Sweep `${sweep_amt:.2f}`,"
+                f" retain `${retain_amt:.2f}`. Run `/sweep {sweep_amt:.2f}`."
             ),
             parse_mode="Markdown",
         )
+
       assets = dict(TIER1)
       if balance >= 100:
         assets[BTC] = "BTCUSD"
+
       target = list(authorized)[0] if authorized else TELEGRAM_CHAT_ID
       for ticker, label in assets.items():
         if ticker in halted or ticker in active_trades:
-          continue  # Per-asset isolation & single active trade monitoring per asset
+          continue
         data = get_signal(ticker)
         if not data:
           continue
-        cstr = str(data["candle"])
+        cstr = data["candle"]
         if last_signals.get(ticker) != cstr:
           last_signals[ticker] = cstr
           lot = calc_lot(ticker, data["sl_dist"])
           icon = "🟢" if data["sig"] == "BUY" else "🔴"
 
-          # Register active trade for real-time break-even and trailing monitor
           active_trades[ticker] = {
               "label": label,
               "sig": data["sig"],
@@ -635,20 +690,15 @@ async def signal_loop(app):
               "be_offset": data["be_offset"],
               "be_alerted": False,
           }
+          save()
 
-          # Clean, streamlined signal message format
           text = (
-              f"⚡ **Aura Quantum** [Score: {data['score']:.0f}]\n"
-              f"Asset: `{label}`\n"
-              f"Direction: `{data['sig']}` {icon}\n"
-              f"Lot: `{lot}`\n"
-              f"SL: `{data['sl']}` | TP: `{data['tp']}`"
+              f"⚡ *{label}* `{data['sig']}` {icon} | Score `{data['score']:.0f}`\n"
+              f"Entry `{data['entry']}` | Lot `{lot}`\n"
+              f"SL `{data['sl']}` | TP `{data['tp']}`"
           )
-
           kb = InlineKeyboardMarkup([[
-              InlineKeyboardButton(
-                  "📢 Post to Channel", callback_data="post_to_channel"
-              )
+              InlineKeyboardButton("Post Signal", callback_data="post_to_channel")
           ]])
           if target and authorized:
             await app.bot.send_message(
@@ -685,6 +735,7 @@ def main():
   app.add_handler(CommandHandler("start", start_cmd))
   app.add_handler(CommandHandler("status", status_cmd))
   app.add_handler(CommandHandler("balance", balance_cmd))
+  app.add_handler(CommandHandler("sweep", sweep_cmd))
   app.add_handler(CommandHandler("off", off_cmd))
   app.add_handler(CommandHandler("on", on_cmd))
   app.add_handler(CommandHandler("reset", reset_cmd))
@@ -694,7 +745,7 @@ def main():
   Thread(target=run_flask, daemon=True).start()
   Thread(target=ping_loop, daemon=True).start()
 
-  logging.info("Aura Quantum Sandbox Running Successfully with BE & Trailing")
+  logging.info("Aura Quantum Telegram Bot running.")
   app.run_polling(drop_pending_updates=True, close_loop=False)
 
 
