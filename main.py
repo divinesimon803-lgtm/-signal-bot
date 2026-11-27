@@ -49,11 +49,15 @@ MAP = {
     "AUDUSD": "AUDUSD=X",
     "BTCUSD": "BTC-USD",
 }
+MAP_REV = {v: k for k, v in MAP.items()}
+
+STANDARD_TARGET = 1000.0  # 100,000 cents = $1,000 equivalent
 
 # Persistent & runtime state
 balance = 20.0
 sweep_base = 20.0
 last_alerted_target = 0.0
+standard_alerted = False
 bot_active = True
 day_start = 20.0
 today = datetime.datetime.now(datetime.timezone.utc).date()
@@ -74,7 +78,8 @@ history = []
 
 
 def load():
-  global history, balance, sweep_base, last_alerted_target, day_start, per_losses, halted, active_trades
+  global history, balance, sweep_base, last_alerted_target, standard_alerted
+  global day_start, per_losses, halted, active_trades, authorized
   if os.path.exists("history.json"):
     try:
       with open("history.json", "r") as f:
@@ -83,10 +88,12 @@ def load():
         balance = float(d.get("balance", 20.0))
         sweep_base = float(d.get("sweep_base", balance))
         last_alerted_target = float(d.get("last_alerted_target", 0.0))
+        standard_alerted = bool(d.get("standard_alerted", False))
         day_start = float(d.get("day_start", balance))
         per_losses = d.get("per_losses", per_losses)
         halted = d.get("halted", {})
         active_trades = d.get("active_trades", {})
+        authorized = {int(uid) for uid in d.get("authorized", [])}
     except Exception as e:
       logging.error(f"Load error: {e}")
 
@@ -100,10 +107,12 @@ def save():
               "balance": balance,
               "sweep_base": sweep_base,
               "last_alerted_target": last_alerted_target,
+              "standard_alerted": standard_alerted,
               "day_start": day_start,
               "per_losses": per_losses,
               "halted": halted,
               "active_trades": active_trades,
+              "authorized": list(authorized),
           },
           f,
           indent=2,
@@ -113,6 +122,17 @@ def save():
 
 
 load()
+
+
+def get_primary_chat_id():
+  if authorized:
+    return next(iter(authorized))
+  if TELEGRAM_CHAT_ID:
+    try:
+      return int(TELEGRAM_CHAT_ID)
+    except ValueError:
+      return TELEGRAM_CHAT_ID
+  return None
 
 
 def new_day():
@@ -155,6 +175,42 @@ def get_sweep_alert():
     save()
     return target, sweep_amt, retain_amt
   return None
+
+
+def check_standard_milestone():
+  global standard_alerted
+  if balance >= STANDARD_TARGET and not standard_alerted:
+    standard_alerted = True
+    save()
+    return True
+  return False
+
+
+def calc_winrate(period="weekly"):
+  now = datetime.datetime.now(datetime.timezone.utc)
+  cutoff = now - datetime.timedelta(days=7 if period == "weekly" else 30)
+  wins = 0
+  losses = 0
+  net_pnl = 0.0
+  for item in history:
+    if "outcome" not in item:
+      continue
+    try:
+      ts = datetime.datetime.fromisoformat(item["ts"])
+      if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=datetime.timezone.utc)
+      if ts >= cutoff:
+        pnl = float(item.get("pnl", 0.0))
+        net_pnl += pnl
+        if item["outcome"] == "WIN":
+          wins += 1
+        elif item["outcome"] == "LOSS":
+          losses += 1
+    except Exception:
+      continue
+  total = wins + losses
+  rate = (wins / total * 100.0) if total > 0 else 0.0
+  return wins, losses, total, rate, round(net_pnl, 2)
 
 
 def record(ticker, outcome, pnl):
@@ -318,6 +374,7 @@ def health():
           "balance": balance,
           "sweep_base": sweep_base,
           "next_sweep_target": round(sweep_base * 3.0, 2),
+          "standard_milestone": STANDARD_TARGET,
           "firm_halted": firm_halted,
           "halted": list(halted.keys()),
           "code": 200,
@@ -335,7 +392,7 @@ def ping_loop():
       requests.get(url, timeout=10)
     except Exception:
       pass
-    time.sleep(300)
+    time.sleep(180)
 
 
 def run_flask():
@@ -358,6 +415,7 @@ async def btn_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
   if context.args and context.args[0] == BOT_PASSCODE:
     authorized.add(update.effective_user.id)
+    save()
     tier = "Tier 1 (4 Majors)" if balance < 100 else "Tier 2 (+BTCUSD)"
     await update.message.reply_text(
         f"🔓 *Aura Quantum Ready*\n"
@@ -384,6 +442,22 @@ async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
       f"📊 *{state}* | Bal: `${balance:.2f}` | Day: `${day_start:.2f}`\n"
       f"Sweep Base: `${sweep_base:.2f}` -> Target: `${sweep_base * 3:.2f}`\n"
       f"Losses: `{per}` | Halted: `{halted_s}`",
+      parse_mode="Markdown",
+  )
+
+
+async def winrate_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+  if update.effective_user.id not in authorized:
+    return
+  mode = context.args[0].lower() if context.args else "weekly"
+  if mode not in ("weekly", "monthly"):
+    mode = "weekly"
+  wins, losses, total, rate, net_pnl = calc_winrate(mode)
+  label = "Weekly" if mode == "weekly" else "Monthly"
+  await update.message.reply_text(
+      f"📈 *{label} Win Rate:* `{rate:.1f}%` (`{wins}W / {losses}L`, `{total}`"
+      f" trades)\nNet P&L: `{net_pnl:+.2f}` | Use `/winrate monthly` or"
+      " `/winrate weekly`.",
       parse_mode="Markdown",
   )
 
@@ -533,7 +607,7 @@ async def clear_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     })
     save()
 
-    label = MAP_REV = {v: k for k, v in MAP.items()}.get(ticker, ticker)
+    label = MAP_REV.get(ticker, ticker)
     msg = (
         f"📝 *{label}* `{outcome}` (`{signed_pnl:+.2f}`) | Bal:"
         f" `${balance:.2f}` | Losses: `{cnt}/5`"
@@ -549,6 +623,11 @@ async def clear_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
           f"\n💎 *3X TARGET `${target:.2f}` HIT* — Sweep `${sweep_amt:.2f}`,"
           f" retain `${retain_amt:.2f}`. Run `/sweep {sweep_amt:.2f}`."
       )
+    if check_standard_milestone():
+      msg += (
+          "\n🏆 *100,000 CENT ($1,000) MILESTONE REACHED* — Ready to transition"
+          " to Standard account."
+      )
     await update.message.reply_text(msg, parse_mode="Markdown")
   except Exception as e:
     await update.message.reply_text(f"Error: {e}", parse_mode="Markdown")
@@ -557,9 +636,10 @@ async def clear_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def heartbeat(app):
   while True:
     await asyncio.sleep(10800)
-    if bot_active and authorized:
+    chat_id = get_primary_chat_id()
+    if bot_active and chat_id:
       await app.bot.send_message(
-          chat_id=list(authorized)[0],
+          chat_id=chat_id,
           text=(
               f"💓 Bal: `${balance:.2f}` | Base: `${sweep_base:.2f}` -> 3x:"
               f" `${sweep_base * 3:.2f}` | Active: `{len(active_trades)}`"
@@ -571,11 +651,11 @@ async def heartbeat(app):
 async def trade_monitor_loop(app):
   while True:
     try:
-      if not bot_active or firm_halted or not authorized:
+      chat_id = get_primary_chat_id()
+      if not bot_active or firm_halted or not chat_id:
         await asyncio.sleep(5)
         continue
 
-      target = list(authorized)[0]
       changed = False
 
       for ticker, trade in list(active_trades.items()):
@@ -597,7 +677,7 @@ async def trade_monitor_loop(app):
             be_price = round(entry + be_offset, decimals)
             changed = True
             await app.bot.send_message(
-                chat_id=target,
+                chat_id=chat_id,
                 text=(
                     f"🛡 *{trade['label']}* +15 pips — Move SL to `{be_price}`."
                 ),
@@ -609,7 +689,7 @@ async def trade_monitor_loop(app):
               trade["current_sl"] = new_sl
               changed = True
               await app.bot.send_message(
-                  chat_id=target,
+                  chat_id=chat_id,
                   text=f"🔒 *{trade['label']}* Trail SL -> `{new_sl}`.",
                   parse_mode="Markdown",
               )
@@ -621,7 +701,7 @@ async def trade_monitor_loop(app):
             be_price = round(entry - be_offset, decimals)
             changed = True
             await app.bot.send_message(
-                chat_id=target,
+                chat_id=chat_id,
                 text=(
                     f"🛡 *{trade['label']}* +15 pips — Move SL to `{be_price}`."
                 ),
@@ -633,7 +713,7 @@ async def trade_monitor_loop(app):
               trade["current_sl"] = new_sl
               changed = True
               await app.bot.send_message(
-                  chat_id=target,
+                  chat_id=chat_id,
                   text=f"🔒 *{trade['label']}* Trail SL -> `{new_sl}`.",
                   parse_mode="Markdown",
               )
@@ -652,14 +732,24 @@ async def signal_loop(app):
         await asyncio.sleep(10)
         continue
       new_day()
+      chat_id = get_primary_chat_id()
       alert = get_sweep_alert()
-      if alert and authorized:
+      if alert and chat_id:
         target, sweep_amt, retain_amt = alert
         await app.bot.send_message(
-            chat_id=list(authorized)[0],
+            chat_id=chat_id,
             text=(
                 f"💎 *3X TARGET `${target:.2f}` HIT* — Sweep `${sweep_amt:.2f}`,"
                 f" retain `${retain_amt:.2f}`. Run `/sweep {sweep_amt:.2f}`."
+            ),
+            parse_mode="Markdown",
+        )
+      if check_standard_milestone() and chat_id:
+        await app.bot.send_message(
+            chat_id=chat_id,
+            text=(
+                "🏆 *100,000 CENT ($1,000) MILESTONE REACHED* — Ready to"
+                " transition to Standard account."
             ),
             parse_mode="Markdown",
         )
@@ -668,7 +758,6 @@ async def signal_loop(app):
       if balance >= 100:
         assets[BTC] = "BTCUSD"
 
-      target = list(authorized)[0] if authorized else TELEGRAM_CHAT_ID
       for ticker, label in assets.items():
         if ticker in halted or ticker in active_trades:
           continue
@@ -700,9 +789,9 @@ async def signal_loop(app):
           kb = InlineKeyboardMarkup([[
               InlineKeyboardButton("Post Signal", callback_data="post_to_channel")
           ]])
-          if target and authorized:
+          if chat_id:
             await app.bot.send_message(
-                chat_id=target,
+                chat_id=chat_id,
                 text=text,
                 parse_mode="Markdown",
                 reply_markup=kb,
@@ -734,6 +823,7 @@ def main():
 
   app.add_handler(CommandHandler("start", start_cmd))
   app.add_handler(CommandHandler("status", status_cmd))
+  app.add_handler(CommandHandler("winrate", winrate_cmd))
   app.add_handler(CommandHandler("balance", balance_cmd))
   app.add_handler(CommandHandler("sweep", sweep_cmd))
   app.add_handler(CommandHandler("off", off_cmd))
@@ -745,7 +835,7 @@ def main():
   Thread(target=run_flask, daemon=True).start()
   Thread(target=ping_loop, daemon=True).start()
 
-  logging.info("Aura Quantum Telegram Bot running.")
+  logging.info("Aura Quantum Temporary Bot running.")
   app.run_polling(drop_pending_updates=True, close_loop=False)
 
 
