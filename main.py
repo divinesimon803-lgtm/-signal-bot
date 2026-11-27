@@ -3,6 +3,7 @@ import datetime
 import json
 import logging
 import os
+import re
 import time
 from threading import Thread
 
@@ -362,6 +363,11 @@ def get_signal(ticker):
   }
 
 
+def format_channel_text(raw_text: str) -> str:
+  cleaned = re.sub(r"\s*\|\s*Score\s+`?\d+`?", "", raw_text)
+  return cleaned.strip()
+
+
 flask_app = Flask(__name__)
 
 
@@ -375,6 +381,7 @@ def health():
           "sweep_base": sweep_base,
           "next_sweep_target": round(sweep_base * 3.0, 2),
           "standard_milestone": STANDARD_TARGET,
+          "active_trades": list(active_trades.keys()),
           "firm_halted": firm_halted,
           "halted": list(halted.keys()),
           "code": 200,
@@ -405,8 +412,9 @@ async def btn_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
   q = update.callback_query
   await q.answer()
   if q.data == "post_to_channel":
+    channel_msg = format_channel_text(q.message.text)
     await context.bot.send_message(
-        chat_id=TELEGRAM_CHANNEL_ID, text=q.message.text, parse_mode="Markdown"
+        chat_id=TELEGRAM_CHANNEL_ID, text=channel_msg, parse_mode="Markdown"
     )
     await q.edit_message_reply_markup(reply_markup=None)
     await q.message.reply_text("Posted to channel.", parse_mode="Markdown")
@@ -435,12 +443,21 @@ async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     return
   state = "PAUSED" if not bot_active or firm_halted else "ACTIVE"
   halted_s = ", ".join(halted.keys()) if halted else "None"
+  tracked = (
+      ", ".join([
+          f"{t.get('label')}({'BE' if t.get('be_alerted') else 'WAIT'})"
+          for t in active_trades.values()
+      ])
+      if active_trades
+      else "None"
+  )
   per = " | ".join(
       [f"{TIER1[k]}:{v}/5" for k, v in per_losses.items() if k in TIER1]
   )
   await update.message.reply_text(
       f"📊 *{state}* | Bal: `${balance:.2f}` | Day: `${day_start:.2f}`\n"
       f"Sweep Base: `${sweep_base:.2f}` -> Target: `${sweep_base * 3:.2f}`\n"
+      f"Tracking: `{tracked}`\n"
       f"Losses: `{per}` | Halted: `{halted_s}`",
       parse_mode="Markdown",
   )
