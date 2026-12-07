@@ -12,6 +12,7 @@ import pandas as pd
 import requests
 import ta
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.constants import ParseMode
 from telegram.ext import (
     ApplicationBuilder,
     CallbackQueryHandler,
@@ -53,6 +54,11 @@ MAP = {
 MAP_REV = {v: k for k, v in MAP.items()}
 
 STANDARD_TARGET = 1000.0  # 100,000 cents = $1,000 equivalent
+SWEEP_MULTIPLIER = 1.5
+ADX_MAX = 35.0
+Z_THRESHOLD = 2.0
+ATR_SL_MULT = 1.5
+RR_MULT = 1.5
 
 # Persistent & runtime state
 balance = 20.0
@@ -76,6 +82,21 @@ last_signals = {}
 active_trades = {}
 authorized = set()
 history = []
+
+EMOJI_PATTERN = re.compile(
+    "["
+    "\U0001F300-\U0001FAFF"
+    "\U00002600-\U000027BF"
+    "\U0001F1E6-\U0001F1FF"
+    "]+",
+    flags=re.UNICODE,
+)
+
+
+def strip_emojis(text: str) -> str:
+  cleaned = EMOJI_PATTERN.sub("", text)
+  cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+  return cleaned.strip()
 
 
 def load():
@@ -163,12 +184,9 @@ def check_firm():
 
 
 def get_sweep_alert():
-  """3x Expansion Rule: Target = 3x post-sweep baseline.
-
-  Sweep 1/3 profit, retain 2/3 capital.
-  """
+  """1.5x Expansion Rule from post-sweep baseline."""
   global last_alerted_target
-  target = round(sweep_base * 3.0, 2)
+  target = round(sweep_base * SWEEP_MULTIPLIER, 2)
   if balance >= target and target > last_alerted_target:
     last_alerted_target = target
     sweep_amt = round(balance / 3.0, 2)
@@ -293,14 +311,14 @@ def get_signal(ticker):
   atr = float(c["atr14"]) if pd.notna(c["atr14"]) else 0.0
   sma50 = float(c["sma50"]) if pd.notna(c["sma50"]) else close_p
   sma200 = float(c["sma200"]) if pd.notna(c["sma200"]) else close_p
-  adx = float(c["adx"]) if pd.notna(c["adx"]) else 15
+  adx = float(c["adx"]) if pd.notna(c["adx"]) else 15.0
   candle = str(pd.to_datetime(df15.index[-2]))
 
-  sig = "BUY" if z < -2.0 else ("SELL" if z > 2.0 else None)
+  sig = "BUY" if z < -Z_THRESHOLD else ("SELL" if z > Z_THRESHOLD else None)
   if not sig:
     return None
 
-  if adx > 25:
+  if adx >= ADX_MAX:
     return None
   if sig == "SELL" and close_p > sma200 and sma50 > sma200:
     return None
@@ -319,35 +337,35 @@ def get_signal(ticker):
 
   if ticker == "JPY=X":
     entry = round(close_p, 2)
-    sl_dist = atr * 1.5
+    sl_dist = atr * ATR_SL_MULT
     be_offset = 0.15
     sl = round(entry - sl_dist, 2) if sig == "BUY" else round(entry + sl_dist, 2)
     tp = (
-        round(entry + sl_dist * 2.0, 2)
+        round(entry + sl_dist * RR_MULT, 2)
         if sig == "BUY"
-        else round(entry - sl_dist * 2.0, 2)
+        else round(entry - sl_dist * RR_MULT, 2)
     )
   elif ticker == "BTC-USD":
     entry = round(close_p, 2)
-    sl_dist = max(atr * 1.5, 50.0)
+    sl_dist = max(atr * ATR_SL_MULT, 50.0)
     be_offset = 150.0
     sl = round(entry - sl_dist, 2) if sig == "BUY" else round(entry + sl_dist, 2)
     tp = (
-        round(entry + sl_dist * 2.0, 2)
+        round(entry + sl_dist * RR_MULT, 2)
         if sig == "BUY"
-        else round(entry - sl_dist * 2.0, 2)
+        else round(entry - sl_dist * RR_MULT, 2)
     )
   else:
     entry = round(close_p, 4)
-    sl_dist = atr * 1.5
+    sl_dist = atr * ATR_SL_MULT
     be_offset = 0.0015
     sl = (
         round(entry - sl_dist, 4) if sig == "BUY" else round(entry + sl_dist, 4)
     )
     tp = (
-        round(entry + sl_dist * 2.0, 4)
+        round(entry + sl_dist * RR_MULT, 4)
         if sig == "BUY"
-        else round(entry - sl_dist * 2.0, 4)
+        else round(entry - sl_dist * RR_MULT, 4)
     )
 
   score = min(abs(z) * 35.0, 99.0)
@@ -364,8 +382,38 @@ def get_signal(ticker):
 
 
 def format_channel_text(raw_text: str) -> str:
-  cleaned = re.sub(r"\s*\|\s*Score\s+`?\d+`?", "", raw_text)
-  return cleaned.strip()
+  # Strip emojis and remove Lot / Score while keeping SL and TP clickable to copy.
+  no_emoji = strip_emojis(raw_text)
+  lines = []
+  for line in no_emoji.splitlines():
+    s = line.strip()
+    if not s:
+      continue
+    s = re.sub(r"\s*\|\s*Score\s+`?\d+`?", "", s)
+    s = re.sub(r"\s*\|\s*Lot\s+`?[^`\s]+`?", "", s)
+    s = re.sub(r"(?i)\bLot\s+`?[^`\s]+`?\s*\|?\s*", "", s)
+    s = s.strip(" |")
+    if s:
+      lines.append(s)
+
+  formatted_lines = []
+  for line in lines:
+    # Convert `SL 1.0800 | TP 1.0900` into tap-to-copy HTML <code> blocks
+    m = re.match(
+        r"^SL\s+`?([^`\s|]+)`?\s*\|\s*TP\s+`?([^`\s|]+)`?$", line
+    )
+    if m:
+      sl_val, tp_val = m.group(1), m.group(2)
+      formatted_lines.append(f"SL: <code>{sl_val}</code>")
+      formatted_lines.append(f"TP: <code>{tp_val}</code>")
+      continue
+    m_entry = re.match(r"^Entry\s+`?([^`\s|]+)`?$", line)
+    if m_entry:
+      formatted_lines.append(f"Entry: <code>{m_entry.group(1)}</code>")
+      continue
+    formatted_lines.append(line.replace("`", ""))
+
+  return "\n".join(formatted_lines).strip()
 
 
 flask_app = Flask(__name__)
@@ -379,7 +427,7 @@ def health():
           "status": "ACTIVE" if bot_active and not firm_halted else "PAUSED",
           "balance": balance,
           "sweep_base": sweep_base,
-          "next_sweep_target": round(sweep_base * 3.0, 2),
+          "next_sweep_target": round(sweep_base * SWEEP_MULTIPLIER, 2),
           "standard_milestone": STANDARD_TARGET,
           "active_trades": list(active_trades.keys()),
           "firm_halted": firm_halted,
@@ -412,9 +460,11 @@ async def btn_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
   q = update.callback_query
   await q.answer()
   if q.data == "post_to_channel":
-    channel_msg = format_channel_text(q.message.text)
+    channel_msg = format_channel_text(q.message.text or "")
     await context.bot.send_message(
-        chat_id=TELEGRAM_CHANNEL_ID, text=channel_msg, parse_mode="Markdown"
+        chat_id=TELEGRAM_CHANNEL_ID,
+        text=channel_msg,
+        parse_mode=ParseMode.HTML,
     )
     await q.edit_message_reply_markup(reply_markup=None)
     await q.message.reply_text("Posted to channel.", parse_mode="Markdown")
@@ -427,8 +477,9 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     tier = "Tier 1 (4 Majors)" if balance < 100 else "Tier 2 (+BTCUSD)"
     await update.message.reply_text(
         f"🔓 *Aura Quantum Ready*\n"
-        f"Bal: `${balance:.2f}` | Base: `${sweep_base:.2f}` | Next 3x:"
-        f" `${sweep_base * 3:.2f}`\n"
+        f"Bal: `${balance:.2f}` | Base: `${sweep_base:.2f}` | Next"
+        f" {SWEEP_MULTIPLIER:g}x:"
+        f" `${sweep_base * SWEEP_MULTIPLIER:.2f}`\n"
         f"Tier: `{tier}` | Risk: `1%`",
         parse_mode="Markdown",
     )
@@ -456,7 +507,8 @@ async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
   )
   await update.message.reply_text(
       f"📊 *{state}* | Bal: `${balance:.2f}` | Day: `${day_start:.2f}`\n"
-      f"Sweep Base: `${sweep_base:.2f}` -> Target: `${sweep_base * 3:.2f}`\n"
+      f"Sweep Base: `${sweep_base:.2f}` -> Target:"
+      f" `${sweep_base * SWEEP_MULTIPLIER:.2f}`\n"
       f"Tracking: `{tracked}`\n"
       f"Losses: `{per}` | Halted: `{halted_s}`",
       parse_mode="Markdown",
@@ -536,7 +588,7 @@ async def balance_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
       save()
       await update.message.reply_text(
           f"💰 Bal: `${balance:.2f}` | Sweep Base: `${sweep_base:.2f}` | Next"
-          f" 3x: `${sweep_base * 3:.2f}`",
+          f" {SWEEP_MULTIPLIER:g}x: `${sweep_base * SWEEP_MULTIPLIER:.2f}`",
           parse_mode="Markdown",
       )
     except Exception:
@@ -546,8 +598,8 @@ async def balance_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
       )
   else:
     await update.message.reply_text(
-        f"💰 Bal: `${balance:.2f}` | Base: `${sweep_base:.2f}` | Next 3x:"
-        f" `${sweep_base * 3:.2f}`",
+        f"💰 Bal: `${balance:.2f}` | Base: `${sweep_base:.2f}` | Next"
+        f" {SWEEP_MULTIPLIER:g}x: `${sweep_base * SWEEP_MULTIPLIER:.2f}`",
         parse_mode="Markdown",
     )
 
@@ -555,7 +607,7 @@ async def balance_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def sweep_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
   """Confirm a profit sweep: `/sweep 20.00` deducts swept cash from balance
 
-  and sets the remaining balance as the new 3x compounding baseline.
+  and sets the remaining balance as the new 1.5x compounding baseline.
   """
   global balance, sweep_base, last_alerted_target
   if update.effective_user.id not in authorized:
@@ -585,7 +637,8 @@ async def sweep_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     save()
     await update.message.reply_text(
         f"✅ Swept `${swept:.2f}` | Retained Base: `${sweep_base:.2f}` | Next"
-        f" 3x Target: `${sweep_base * 3:.2f}`",
+        f" {SWEEP_MULTIPLIER:g}x Target:"
+        f" `${sweep_base * SWEEP_MULTIPLIER:.2f}`",
         parse_mode="Markdown",
     )
   except Exception as e:
@@ -637,8 +690,9 @@ async def clear_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if alert:
       target, sweep_amt, retain_amt = alert
       msg += (
-          f"\n💎 *3X TARGET `${target:.2f}` HIT* — Sweep `${sweep_amt:.2f}`,"
-          f" retain `${retain_amt:.2f}`. Run `/sweep {sweep_amt:.2f}`."
+          f"\n💎 *{SWEEP_MULTIPLIER:g}X TARGET `${target:.2f}` HIT* — Sweep"
+          f" `${sweep_amt:.2f}`, retain `${retain_amt:.2f}`. Run `/sweep"
+          f" {sweep_amt:.2f}`."
       )
     if check_standard_milestone():
       msg += (
@@ -658,14 +712,17 @@ async def heartbeat(app):
       await app.bot.send_message(
           chat_id=chat_id,
           text=(
-              f"💓 Bal: `${balance:.2f}` | Base: `${sweep_base:.2f}` -> 3x:"
-              f" `${sweep_base * 3:.2f}` | Active: `{len(active_trades)}`"
+              f"💓 Bal: `${balance:.2f}` | Base: `${sweep_base:.2f}` ->"
+              f" {SWEEP_MULTIPLIER:g}x:"
+              f" `${sweep_base * SWEEP_MULTIPLIER:.2f}` | Active:"
+              f" `{len(active_trades)}`"
           ),
           parse_mode="Markdown",
       )
 
 
 async def trade_monitor_loop(app):
+  # Breakeven at +15 pips only (profit trailing removed).
   while True:
     try:
       chat_id = get_primary_chat_id()
@@ -682,7 +739,6 @@ async def trade_monitor_loop(app):
         current_price = float(df.iloc[-1]["Close"])
         sig = trade["sig"]
         entry = trade["entry"]
-        tp = trade["tp"]
         be_offset = trade["be_offset"]
         pip_size = 0.01 if ticker == "JPY=X" else 0.0001
         decimals = 2 if ticker == "JPY=X" else 4
@@ -692,6 +748,7 @@ async def trade_monitor_loop(app):
           if not trade.get("be_alerted") and pips_diff >= 15.0:
             trade["be_alerted"] = True
             be_price = round(entry + be_offset, decimals)
+            trade["current_sl"] = be_price
             changed = True
             await app.bot.send_message(
                 chat_id=chat_id,
@@ -700,22 +757,13 @@ async def trade_monitor_loop(app):
                 ),
                 parse_mode="Markdown",
             )
-          if current_price > trade["current_sl"] + (be_offset * 2):
-            new_sl = round(trade["current_sl"] + be_offset, decimals)
-            if new_sl < tp:
-              trade["current_sl"] = new_sl
-              changed = True
-              await app.bot.send_message(
-                  chat_id=chat_id,
-                  text=f"🔒 *{trade['label']}* Trail SL -> `{new_sl}`.",
-                  parse_mode="Markdown",
-              )
 
         elif sig == "SELL":
           pips_diff = (entry - current_price) / pip_size
           if not trade.get("be_alerted") and pips_diff >= 15.0:
             trade["be_alerted"] = True
             be_price = round(entry - be_offset, decimals)
+            trade["current_sl"] = be_price
             changed = True
             await app.bot.send_message(
                 chat_id=chat_id,
@@ -724,16 +772,6 @@ async def trade_monitor_loop(app):
                 ),
                 parse_mode="Markdown",
             )
-          if current_price < trade["current_sl"] - (be_offset * 2):
-            new_sl = round(trade["current_sl"] - be_offset, decimals)
-            if new_sl > tp:
-              trade["current_sl"] = new_sl
-              changed = True
-              await app.bot.send_message(
-                  chat_id=chat_id,
-                  text=f"🔒 *{trade['label']}* Trail SL -> `{new_sl}`.",
-                  parse_mode="Markdown",
-              )
 
       if changed:
         save()
@@ -756,8 +794,9 @@ async def signal_loop(app):
         await app.bot.send_message(
             chat_id=chat_id,
             text=(
-                f"💎 *3X TARGET `${target:.2f}` HIT* — Sweep `${sweep_amt:.2f}`,"
-                f" retain `${retain_amt:.2f}`. Run `/sweep {sweep_amt:.2f}`."
+                f"💎 *{SWEEP_MULTIPLIER:g}X TARGET `${target:.2f}` HIT* — Sweep"
+                f" `${sweep_amt:.2f}`, retain `${retain_amt:.2f}`. Run `/sweep"
+                f" {sweep_amt:.2f}`."
             ),
             parse_mode="Markdown",
         )
@@ -798,6 +837,7 @@ async def signal_loop(app):
           }
           save()
 
+          # Private alert keeps Lot for your personal/bot reference; channel post strips Lot & emojis.
           text = (
               f"⚡ *{label}* `{data['sig']}` {icon} | Score `{data['score']:.0f}`\n"
               f"Entry `{data['entry']}` | Lot `{lot}`\n"
