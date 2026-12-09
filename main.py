@@ -55,10 +55,14 @@ MAP_REV = {v: k for k, v in MAP.items()}
 
 STANDARD_TARGET = 1000.0  # 100,000 cents = $1,000 equivalent
 SWEEP_MULTIPLIER = 1.5
-ADX_MAX = 35.0
-Z_THRESHOLD = 2.0
+SWEEP_SHARE = 0.5  # 50/50 split: 50% sweep, 50% retain
+ADX_MAX = 25.0
+Z_THRESHOLD = 2.2
+Z_RESET_THRESHOLD = 1.0
+COOLDOWN_MINUTES = 45
 ATR_SL_MULT = 1.5
-RR_MULT = 1.5
+ATR_BE_MULT = 1.0
+RR_MULT = 2.0
 
 # Persistent & runtime state
 balance = 20.0
@@ -80,6 +84,8 @@ firm_halted = False
 firm_reason = ""
 last_signals = {}
 active_trades = {}
+last_trade_close_ts = {}  # ticker -> unix timestamp (seconds)
+last_trade_side = {}      # ticker -> "BUY" or "SELL"
 authorized = set()
 history = []
 
@@ -102,6 +108,7 @@ def strip_emojis(text: str) -> str:
 def load():
   global history, balance, sweep_base, last_alerted_target, standard_alerted
   global day_start, per_losses, halted, active_trades, authorized
+  global last_trade_close_ts, last_trade_side
   if os.path.exists("history.json"):
     try:
       with open("history.json", "r") as f:
@@ -115,6 +122,12 @@ def load():
         per_losses = d.get("per_losses", per_losses)
         halted = d.get("halted", {})
         active_trades = d.get("active_trades", {})
+        last_trade_close_ts = {
+            k: float(v) for k, v in d.get("last_trade_close_ts", {}).items()
+        }
+        last_trade_side = {
+            k: str(v).upper() for k, v in d.get("last_trade_side", {}).items()
+        }
         authorized = {int(uid) for uid in d.get("authorized", [])}
     except Exception as e:
       logging.error(f"Load error: {e}")
@@ -134,6 +147,8 @@ def save():
               "per_losses": per_losses,
               "halted": halted,
               "active_trades": active_trades,
+              "last_trade_close_ts": last_trade_close_ts,
+              "last_trade_side": last_trade_side,
               "authorized": list(authorized),
           },
           f,
@@ -184,12 +199,12 @@ def check_firm():
 
 
 def get_sweep_alert():
-  """1.5x Expansion Rule from post-sweep baseline."""
+  """1.5x Expansion Rule with 50/50 split from post-sweep baseline."""
   global last_alerted_target
   target = round(sweep_base * SWEEP_MULTIPLIER, 2)
   if balance >= target and target > last_alerted_target:
     last_alerted_target = target
-    sweep_amt = round(balance / 3.0, 2)
+    sweep_amt = round(balance * SWEEP_SHARE, 2)
     retain_amt = round(balance - sweep_amt, 2)
     save()
     return target, sweep_amt, retain_amt
@@ -236,6 +251,7 @@ def record(ticker, outcome, pnl):
   global balance
   new_day()
   balance = round(balance + pnl, 2)
+  last_trade_close_ts[ticker] = time.time()
   if outcome == "WIN":
     per_losses[ticker] = 0
   else:
@@ -245,6 +261,21 @@ def record(ticker, outcome, pnl):
   check_firm()
   save()
   return per_losses.get(ticker, 0)
+
+
+def is_cooldown_active(ticker: str) -> bool:
+  last_close = last_trade_close_ts.get(ticker)
+  if not last_close:
+    return False
+  elapsed_min = (time.time() - float(last_close)) / 60.0
+  return elapsed_min < COOLDOWN_MINUTES
+
+
+def is_repeat_direction_blocked(ticker: str, sig: str, z_now: float) -> bool:
+  prev_side = last_trade_side.get(ticker)
+  if prev_side == sig and abs(z_now) > Z_RESET_THRESHOLD:
+    return True
+  return False
 
 
 def calc_lot(ticker, sl_dist):
@@ -303,23 +334,45 @@ def fetch(ticker, interval="15m", period="10d"):
 def get_signal(ticker):
   df15 = fetch(ticker, "15m", "10d")
   df1h = fetch(ticker, "60m", "60d")
-  if df15 is None or len(df15) < 50:
+  if df15 is None or len(df15) < 51:
     return None
+
   c = df15.iloc[-2]
+  p = df15.iloc[-3]
+
   close_p = float(c["Close"])
   z = float(c["z_score"]) if pd.notna(c["z_score"]) else 0.0
+  z_prev = float(p["z_score"]) if pd.notna(p["z_score"]) else z
   atr = float(c["atr14"]) if pd.notna(c["atr14"]) else 0.0
   sma50 = float(c["sma50"]) if pd.notna(c["sma50"]) else close_p
   sma200 = float(c["sma200"]) if pd.notna(c["sma200"]) else close_p
   adx = float(c["adx"]) if pd.notna(c["adx"]) else 15.0
+  adx_prev = float(p["adx"]) if pd.notna(p["adx"]) else adx
   candle = str(pd.to_datetime(df15.index[-2]))
 
-  sig = "BUY" if z < -Z_THRESHOLD else ("SELL" if z > Z_THRESHOLD else None)
+  if atr <= 0:
+    return None
+
+  # Extreme |Z| > 2.2 with Z-hook turn back toward mean
+  has_z_hook = abs(z) < abs(z_prev)
+  sig = None
+  if z < -Z_THRESHOLD and has_z_hook:
+    sig = "BUY"
+  elif z > Z_THRESHOLD and has_z_hook:
+    sig = "SELL"
   if not sig:
     return None
 
-  if adx >= ADX_MAX:
+  # ADX < 25.0 and non-rising
+  if adx >= ADX_MAX or adx > adx_prev:
     return None
+
+  # Cooldown and repeat-direction |Z| <= 1.0 reset checks
+  if is_cooldown_active(ticker):
+    return None
+  if is_repeat_direction_blocked(ticker, sig, z):
+    return None
+
   if sig == "SELL" and close_p > sma200 and sma50 > sma200:
     return None
   if sig == "BUY" and close_p < sma200 and sma50 < sma200:
@@ -335,38 +388,23 @@ def get_signal(ticker):
     if sig == "SELL" and hclose > hsma200 and hz < -1.0:
       return None
 
+  sl_dist = atr * ATR_SL_MULT
+  be_dist = atr * ATR_BE_MULT
+  tp_dist = sl_dist * RR_MULT
+
   if ticker == "JPY=X":
-    entry = round(close_p, 2)
-    sl_dist = atr * ATR_SL_MULT
-    be_offset = 0.15
-    sl = round(entry - sl_dist, 2) if sig == "BUY" else round(entry + sl_dist, 2)
-    tp = (
-        round(entry + sl_dist * RR_MULT, 2)
-        if sig == "BUY"
-        else round(entry - sl_dist * RR_MULT, 2)
-    )
+    decimals = 2
+    sl_dist = max(sl_dist, 0.02)
   elif ticker == "BTC-USD":
-    entry = round(close_p, 2)
-    sl_dist = max(atr * ATR_SL_MULT, 50.0)
-    be_offset = 150.0
-    sl = round(entry - sl_dist, 2) if sig == "BUY" else round(entry + sl_dist, 2)
-    tp = (
-        round(entry + sl_dist * RR_MULT, 2)
-        if sig == "BUY"
-        else round(entry - sl_dist * RR_MULT, 2)
-    )
+    decimals = 2
+    sl_dist = max(sl_dist, 50.0)
   else:
-    entry = round(close_p, 4)
-    sl_dist = atr * ATR_SL_MULT
-    be_offset = 0.0015
-    sl = (
-        round(entry - sl_dist, 4) if sig == "BUY" else round(entry + sl_dist, 4)
-    )
-    tp = (
-        round(entry + sl_dist * RR_MULT, 4)
-        if sig == "BUY"
-        else round(entry - sl_dist * RR_MULT, 4)
-    )
+    decimals = 4
+    sl_dist = max(sl_dist, 0.0002)
+
+  entry = round(close_p, decimals)
+  sl = round(entry - sl_dist, decimals) if sig == "BUY" else round(entry + sl_dist, decimals)
+  tp = round(entry + tp_dist, decimals) if sig == "BUY" else round(entry - tp_dist, decimals)
 
   score = min(abs(z) * 35.0, 99.0)
   return {
@@ -374,7 +412,8 @@ def get_signal(ticker):
       "entry": entry,
       "sl": sl,
       "tp": tp,
-      "be_offset": be_offset,
+      "be_dist": be_dist,
+      "decimals": decimals,
       "sl_dist": sl_dist,
       "candle": candle,
       "score": score,
@@ -382,7 +421,6 @@ def get_signal(ticker):
 
 
 def format_channel_text(raw_text: str) -> str:
-  # Strip emojis and remove Lot / Score while keeping SL and TP clickable to copy.
   no_emoji = strip_emojis(raw_text)
   lines = []
   for line in no_emoji.splitlines():
@@ -398,7 +436,6 @@ def format_channel_text(raw_text: str) -> str:
 
   formatted_lines = []
   for line in lines:
-    # Convert `SL 1.0800 | TP 1.0900` into tap-to-copy HTML <code> blocks
     m = re.match(
         r"^SL\s+`?([^`\s|]+)`?\s*\|\s*TP\s+`?([^`\s|]+)`?$", line
     )
@@ -480,7 +517,7 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"Bal: `${balance:.2f}` | Base: `${sweep_base:.2f}` | Next"
         f" {SWEEP_MULTIPLIER:g}x:"
         f" `${sweep_base * SWEEP_MULTIPLIER:.2f}`\n"
-        f"Tier: `{tier}` | Risk: `1%`",
+        f"Tier: `{tier}` | Risk: `1%` | BE: `{ATR_BE_MULT:g}x ATR`",
         parse_mode="Markdown",
     )
   else:
@@ -553,13 +590,15 @@ async def on_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def reset_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-  global bot_active, firm_halted, firm_reason, halted, per_losses, day_start, active_trades, last_alerted_target
+  global bot_active, firm_halted, firm_reason, halted, per_losses, day_start, active_trades, last_alerted_target, last_trade_close_ts, last_trade_side
   if update.effective_user.id not in authorized:
     return
   firm_halted = False
   firm_reason = ""
   halted = {}
   active_trades = {}
+  last_trade_close_ts = {}
+  last_trade_side = {}
   last_alerted_target = 0.0
   for k in per_losses:
     per_losses[k] = 0
@@ -722,7 +761,7 @@ async def heartbeat(app):
 
 
 async def trade_monitor_loop(app):
-  # Breakeven at +15 pips only (profit trailing removed).
+  # Breakeven at 1.0x ATR only (profit trailing removed).
   while True:
     try:
       chat_id = get_primary_chat_id()
@@ -738,37 +777,41 @@ async def trade_monitor_loop(app):
           continue
         current_price = float(df.iloc[-1]["Close"])
         sig = trade["sig"]
-        entry = trade["entry"]
-        be_offset = trade["be_offset"]
-        pip_size = 0.01 if ticker == "JPY=X" else 0.0001
-        decimals = 2 if ticker == "JPY=X" else 4
+        entry = float(trade["entry"])
+        be_dist = float(trade.get("be_dist", 0.0) or 0.0)
+        decimals = int(trade.get("decimals", 2 if ticker == "JPY=X" else 4))
+
+        if be_dist <= 0:
+          continue
 
         if sig == "BUY":
-          pips_diff = (current_price - entry) / pip_size
-          if not trade.get("be_alerted") and pips_diff >= 15.0:
+          favorable_move = current_price - entry
+          if not trade.get("be_alerted") and favorable_move >= be_dist:
             trade["be_alerted"] = True
-            be_price = round(entry + be_offset, decimals)
+            be_price = entry
             trade["current_sl"] = be_price
             changed = True
             await app.bot.send_message(
                 chat_id=chat_id,
                 text=(
-                    f"🛡 *{trade['label']}* +15 pips — Move SL to `{be_price}`."
+                    f"🛡 *{trade['label']}* +{ATR_BE_MULT:g}x ATR reached — Move SL"
+                    f" to breakeven `{be_price:.{decimals}f}`."
                 ),
                 parse_mode="Markdown",
             )
 
         elif sig == "SELL":
-          pips_diff = (entry - current_price) / pip_size
-          if not trade.get("be_alerted") and pips_diff >= 15.0:
+          favorable_move = entry - current_price
+          if not trade.get("be_alerted") and favorable_move >= be_dist:
             trade["be_alerted"] = True
-            be_price = round(entry - be_offset, decimals)
+            be_price = entry
             trade["current_sl"] = be_price
             changed = True
             await app.bot.send_message(
                 chat_id=chat_id,
                 text=(
-                    f"🛡 *{trade['label']}* +15 pips — Move SL to `{be_price}`."
+                    f"🛡 *{trade['label']}* +{ATR_BE_MULT:g}x ATR reached — Move SL"
+                    f" to breakeven `{be_price:.{decimals}f}`."
                 ),
                 parse_mode="Markdown",
             )
@@ -817,12 +860,15 @@ async def signal_loop(app):
       for ticker, label in assets.items():
         if ticker in halted or ticker in active_trades:
           continue
+        if is_cooldown_active(ticker):
+          continue
         data = get_signal(ticker)
         if not data:
           continue
         cstr = data["candle"]
         if last_signals.get(ticker) != cstr:
           last_signals[ticker] = cstr
+          last_trade_side[ticker] = data["sig"]
           lot = calc_lot(ticker, data["sl_dist"])
           icon = "🟢" if data["sig"] == "BUY" else "🔴"
 
@@ -832,12 +878,12 @@ async def signal_loop(app):
               "entry": data["entry"],
               "tp": data["tp"],
               "current_sl": data["sl"],
-              "be_offset": data["be_offset"],
+              "be_dist": data["be_dist"],
+              "decimals": data["decimals"],
               "be_alerted": False,
           }
           save()
 
-          # Private alert keeps Lot for your personal/bot reference; channel post strips Lot & emojis.
           text = (
               f"⚡ *{label}* `{data['sig']}` {icon} | Score `{data['score']:.0f}`\n"
               f"Entry `{data['entry']}` | Lot `{lot}`\n"
@@ -883,18 +929,4 @@ def main():
   app.add_handler(CommandHandler("winrate", winrate_cmd))
   app.add_handler(CommandHandler("balance", balance_cmd))
   app.add_handler(CommandHandler("sweep", sweep_cmd))
-  app.add_handler(CommandHandler("off", off_cmd))
-  app.add_handler(CommandHandler("on", on_cmd))
-  app.add_handler(CommandHandler("reset", reset_cmd))
-  app.add_handler(CommandHandler("clear", clear_cmd))
-  app.add_handler(CallbackQueryHandler(btn_handler))
-
-  Thread(target=run_flask, daemon=True).start()
-  Thread(target=ping_loop, daemon=True).start()
-
-  logging.info("Aura Quantum Temporary Bot running.")
-  app.run_polling(drop_pending_updates=True, close_loop=False)
-
-
-if __name__ == "__main__":
-  main()
+  app.add
