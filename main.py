@@ -929,4 +929,18 @@ def main():
   app.add_handler(CommandHandler("winrate", winrate_cmd))
   app.add_handler(CommandHandler("balance", balance_cmd))
   app.add_handler(CommandHandler("sweep", sweep_cmd))
-  app.add
+  app.add_handler(CommandHandler("off", off_cmd))
+  app.add_handler(CommandHandler("on", on_cmd))
+  app.add_handler(CommandHandler("reset", reset_cmd))
+  app.add_handler(CommandHandler("clear", clear_cmd))
+  app.add_handler(CallbackQueryHandler(btn_handler))
+
+  Thread(target=run_flask, daemon=True).start()
+  Thread(target=ping_loop, daemon=True).start()
+
+  logging.info("Aura Quantum Temporary Bot running.")
+  app.run_polling(drop_pending_updates=True, close_loop=False)
+
+
+if __name__ == "__main__":
+  main()
