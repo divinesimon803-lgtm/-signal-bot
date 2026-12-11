@@ -56,9 +56,11 @@ MAP_REV = {v: k for k, v in MAP.items()}
 STANDARD_TARGET = 1000.0  # 100,000 cents = $1,000 equivalent
 SWEEP_MULTIPLIER = 1.5
 SWEEP_SHARE = 0.5  # 50/50 split: 50% sweep, 50% retain
-ADX_MAX = 25.0
-Z_THRESHOLD = 2.2
+Z_WINDOW = 50
+Z_THRESHOLD = 1.75
 Z_RESET_THRESHOLD = 1.0
+ADX_MAX = 30.0
+MAX_SPREAD_ATR_PCT = 32.0
 COOLDOWN_MINUTES = 45
 ATR_SL_MULT = 1.5
 ATR_BE_MULT = 1.0
@@ -294,6 +296,18 @@ def calc_lot(ticker, sl_dist):
   return max(round(risk_dollars / rpl, 2), 0.01)
 
 
+def estimate_spread_price(ticker: str, close_p: float, atr: float) -> float:
+  # Yahoo Finance quotes lack live broker bid/ask; use a conservative proxy
+  # when estimating spread/ATR cost ratio.
+  if atr <= 0 or close_p <= 0:
+    return 0.0
+  if ticker == "BTC-USD":
+    return max(close_p * 0.0005, 5.0)
+  if ticker == "JPY=X":
+    return 0.002
+  return 0.00002
+
+
 def fetch(ticker, interval="15m", period="10d"):
   try:
     df = yf.download(
@@ -321,10 +335,10 @@ def fetch(ticker, interval="15m", period="10d"):
     try:
       df["adx"] = ta.trend.adx(high, low, close, window=14)
     except Exception:
-      df["adx"] = 15
-    df["z_score"] = (close - close.rolling(50).mean()) / close.rolling(
-        50
-    ).std()
+      df["adx"] = 15.0
+    roll_mean = close.rolling(Z_WINDOW).mean()
+    roll_std = close.rolling(Z_WINDOW).std().replace(0, pd.NA)
+    df["z_score"] = (close - roll_mean) / roll_std
     return df
   except Exception as e:
     logging.error(f"Fetch error ({ticker}): {e}")
@@ -334,7 +348,7 @@ def fetch(ticker, interval="15m", period="10d"):
 def get_signal(ticker):
   df15 = fetch(ticker, "15m", "10d")
   df1h = fetch(ticker, "60m", "60d")
-  if df15 is None or len(df15) < 51:
+  if df15 is None or len(df15) < Z_WINDOW + 2:
     return None
 
   c = df15.iloc[-2]
@@ -347,24 +361,29 @@ def get_signal(ticker):
   sma50 = float(c["sma50"]) if pd.notna(c["sma50"]) else close_p
   sma200 = float(c["sma200"]) if pd.notna(c["sma200"]) else close_p
   adx = float(c["adx"]) if pd.notna(c["adx"]) else 15.0
-  adx_prev = float(p["adx"]) if pd.notna(p["adx"]) else adx
   candle = str(pd.to_datetime(df15.index[-2]))
 
   if atr <= 0:
     return None
 
-  # Extreme |Z| > 2.2 with Z-hook turn back toward mean
+  # Rule 1: Extreme |Z| >= 1.75 with lightweight Z-hook back toward mean
   has_z_hook = abs(z) < abs(z_prev)
   sig = None
-  if z < -Z_THRESHOLD and has_z_hook:
+  if z <= -Z_THRESHOLD and has_z_hook:
     sig = "BUY"
-  elif z > Z_THRESHOLD and has_z_hook:
+  elif z >= Z_THRESHOLD and has_z_hook:
     sig = "SELL"
   if not sig:
     return None
 
-  # ADX < 25.0 and non-rising
-  if adx >= ADX_MAX or adx > adx_prev:
+  # Rule 2: Non-trending regime cap (ADX < 30.0)
+  if adx >= ADX_MAX:
+    return None
+
+  # Rule 3: Spread / ATR cost cap (<= 32.0%)
+  spread_price = estimate_spread_price(ticker, close_p, atr)
+  spread_atr_pct = (spread_price / atr) * 100.0
+  if spread_atr_pct > MAX_SPREAD_ATR_PCT:
     return None
 
   # Cooldown and repeat-direction |Z| <= 1.0 reset checks
@@ -406,7 +425,7 @@ def get_signal(ticker):
   sl = round(entry - sl_dist, decimals) if sig == "BUY" else round(entry + sl_dist, decimals)
   tp = round(entry + tp_dist, decimals) if sig == "BUY" else round(entry - tp_dist, decimals)
 
-  score = min(abs(z) * 35.0, 99.0)
+  score = min(abs(z) * 40.0, 99.0)
   return {
       "sig": sig,
       "entry": entry,
