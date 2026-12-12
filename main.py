@@ -37,8 +37,7 @@ if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID or not BOT_PASSCODE:
       " TELEGRAM_CHAT_ID, BOT_PASSCODE)."
   )
 
-# ===== AURA QUANTUM - MASTER BLUEPRINT + 6 PAIRS =====
-# Blueprint rules locked. Only change vs PDF: 6 pairs instead of 4 for more chances.
+# ===== AURA QUANTUM - UNIFIED 6-PAIR BLUEPRINT =====
 TIER1 = {
     "EURUSD=X": "EURUSD",
     "GBPUSD=X": "GBPUSD",
@@ -60,21 +59,23 @@ MAP = {
 MAP_REV = {v: k for k, v in MAP.items()}
 
 STANDARD_TARGET = 1000.0
+TIER2_THRESHOLD = 100.0
 SWEEP_MULTIPLIER = 1.5
 SWEEP_SHARE = 0.5
 Z_WINDOW = 50
-# --- BLUEPRINT RULES - DO NOT CHANGE ---
+# --- UNIFIED BLUEPRINT RULES ---
 Z_THRESHOLD = 2.0
 Z_RESET_THRESHOLD = 1.0
-ADX_MAX = 27.0
+ADX_MAX = 25.0
 ATR_STRETCH_MIN = 1.2
 MAX_SPREAD_ATR_PCT = 32.0
 COOLDOWN_MINUTES = 45
 ATR_SL_MULT = 1.5
 ATR_BE_MULT = 1.0
 RR_MULT = 2.0
-RISK_PCT = 0.01  # 1% per trade - Blueprint
+RISK_PCT = 0.01
 MAX_LOSSES_PER_PAIR = 5
+MAX_DAILY_DD_PCT = 0.05
 
 # Persistent & runtime state
 balance = 20.0
@@ -84,15 +85,7 @@ standard_alerted = False
 bot_active = True
 day_start = 20.0
 today = datetime.datetime.now(datetime.timezone.utc).date()
-per_losses = {
-    "EURUSD=X": 0,
-    "GBPUSD=X": 0,
-    "JPY=X": 0,
-    "AUDUSD=X": 0,
-    "NZDUSD=X": 0,
-    "EURGBP=X": 0,
-    "BTC-USD": 0,
-}
+per_losses = {k: 0 for k in MAP_REV}
 halted = {}
 firm_halted = False
 firm_reason = ""
@@ -144,7 +137,9 @@ def load():
         last_alerted_target = float(d.get("last_alerted_target", 0.0))
         standard_alerted = bool(d.get("standard_alerted", False))
         day_start = float(d.get("day_start", balance))
-        per_losses = d.get("per_losses", per_losses)
+        loaded_losses = d.get("per_losses", {})
+        for k in per_losses:
+          per_losses[k] = int(loaded_losses.get(k, 0))
         halted = d.get("halted", {})
         active_trades = d.get("active_trades", {})
         last_trade_close_ts = {
@@ -215,9 +210,9 @@ def new_day():
 def check_firm():
   global firm_halted, firm_reason, bot_active
   new_day()
-  if balance <= day_start * 0.95:
+  if balance <= day_start * (1.0 - MAX_DAILY_DD_PCT):
     firm_halted = True
-    firm_reason = "Daily -5% drawdown limit reached"
+    firm_reason = f"Daily -{MAX_DAILY_DD_PCT * 100:.0f}% drawdown limit reached"
     bot_active = False
     save()
     return True
@@ -389,17 +384,11 @@ def get_signal(ticker):
   if atr <= 0:
     return None
 
-  # ===== BLUEPRINT 5 RULES - ALL MUST PASS =====
-  # Rule 1: ADX < 27.0
   rule1 = adx < ADX_MAX
-  # Rule 2: ADX must be falling or flat - 20.0 -> 20.1 blocks
   rule2 = adx <= adx_prev
-  # Rule 3: ATR stretch >= 1.2
   atr_stretch = abs(close_p - sma50) / atr if atr > 0 else 0.0
   rule3 = atr_stretch >= ATR_STRETCH_MIN
-  # Rule 4: Z hook - shrinking back toward 0
   rule4 = abs(z) < abs(z_prev)
-  # Rule 5: BOTH Z now and Z prev >= 2.0
   rule5 = abs(z) >= Z_THRESHOLD and abs(z_prev) >= Z_THRESHOLD
 
   if not (rule1 and rule2 and rule3 and rule4 and rule5):
@@ -413,25 +402,21 @@ def get_signal(ticker):
   if not sig:
     return None
 
-  # Spread / ATR cost cap
   spread_price = estimate_spread_price(ticker, close_p, atr)
   spread_atr_pct = (spread_price / atr) * 100.0
   if spread_atr_pct > MAX_SPREAD_ATR_PCT:
     return None
 
-  # Cooldown and repeat-direction reset
   if is_cooldown_active(ticker):
     return None
   if is_repeat_direction_blocked(ticker, sig, z):
     return None
 
-  # SMA200 trend filter - don't fight strong trend
   if sig == "SELL" and close_p > sma200 and sma50 > sma200:
     return None
   if sig == "BUY" and close_p < sma200 and sma50 < sma200:
     return None
 
-  # H1 confirmation
   if df1h is not None and len(df1h) > 50:
     h = df1h.iloc[-2]
     hz = float(h["z_score"]) if pd.notna(h["z_score"]) else 0.0
@@ -571,13 +556,14 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
   if context.args and context.args[0] == BOT_PASSCODE:
     authorized.add(update.effective_user.id)
     save()
-    tier = "Tier 1 (6 Majors)" if balance < 100 else "Tier 2 (+BTCUSD)"
+    tier = "Tier 1 (6 Pairs)" if balance < TIER2_THRESHOLD else "Tier 2 (+BTCUSD)"
     await update.message.reply_text(
         f"🔓 *AURA QUANTUM Ready - Blueprint*\n"
         f"Bal: `${balance:.2f}` | Base: `${sweep_base:.2f}` | Next"
         f" {SWEEP_MULTIPLIER:g}x:"
         f" `${sweep_base * SWEEP_MULTIPLIER:.2f}`\n"
-        f"Tier: `{tier}` | Risk: `1%` | Z: `2.0` | ADX: `<27` | Stretch: `1.2`",
+        f"Tier: `{tier}` | Risk: `1%` | Z: `2.0` | ADX: `<{ADX_MAX:g}` | Stretch:"
+        f" `{ATR_STRETCH_MIN:g}`",
         parse_mode="Markdown",
     )
   else:
@@ -903,7 +889,7 @@ async def signal_loop(app):
         )
 
       assets = dict(TIER1)
-      if balance >= 100:
+      if balance >= TIER2_THRESHOLD:
         assets[BTC] = "BTCUSD"
 
       for ticker, label in assets.items():
