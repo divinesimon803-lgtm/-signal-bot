@@ -37,14 +37,15 @@ if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID or not BOT_PASSCODE:
       " TELEGRAM_CHAT_ID, BOT_PASSCODE)."
   )
 
-# ===== AURA QUANTUM - UNIFIED 6-PAIR BLUEPRINT =====
+# ===== AURA QUANTUM - TELEGRAM MATCHES MT5 (OLD CONFIG) =====
+# MT5 Config: REQUIRE_Z_HOOK=False, REQUIRE_FALLING_ADX=False,
+# MIN_ATR_STRETCH=0.0, USE_H1_FILTER=False, MAX_SPREAD_ATR_PCT=0.0
+# COOLDOWN=60, ADX_CAP=25.0, Z=2.0, 4 PAIRS ONLY
 TIER1 = {
     "EURUSD=X": "EURUSD",
     "GBPUSD=X": "GBPUSD",
     "JPY=X": "USDJPY",
     "AUDUSD=X": "AUDUSD",
-    "NZDUSD=X": "NZDUSD",
-    "EURGBP=X": "EURGBP",
 }
 BTC = "BTC-USD"
 MAP = {
@@ -52,8 +53,6 @@ MAP = {
     "GBPUSD": "GBPUSD=X",
     "USDJPY": "JPY=X",
     "AUDUSD": "AUDUSD=X",
-    "NZDUSD": "NZDUSD=X",
-    "EURGBP": "EURGBP=X",
     "BTCUSD": "BTC-USD",
 }
 MAP_REV = {v: k for k, v in MAP.items()}
@@ -63,19 +62,23 @@ TIER2_THRESHOLD = 100.0
 SWEEP_MULTIPLIER = 1.5
 SWEEP_SHARE = 0.5
 Z_WINDOW = 50
-# --- UNIFIED BLUEPRINT RULES ---
+# --- MATCH MT5 CONFIG EXACTLY ---
 Z_THRESHOLD = 2.0
 Z_RESET_THRESHOLD = 1.0
 ADX_MAX = 25.0
-ATR_STRETCH_MIN = 1.2
-MAX_SPREAD_ATR_PCT = 32.0
-COOLDOWN_MINUTES = 45
+ATR_STRETCH_MIN = 0.0  # OFF in MT5
+MAX_SPREAD_ATR_PCT = 0.0  # OFF in MT5
+COOLDOWN_MINUTES = 60  # MT5 COOLDOWN_MINUTES
+POST_TRADE_COOLDOWN = 60  # same as COOLDOWN for Telegram single timer
 ATR_SL_MULT = 1.5
 ATR_BE_MULT = 1.0
 RR_MULT = 2.0
 RISK_PCT = 0.01
 MAX_LOSSES_PER_PAIR = 5
 MAX_DAILY_DD_PCT = 0.05
+REQUIRE_Z_HOOK = False  # MT5 OFF
+REQUIRE_FALLING_ADX = False  # MT5 OFF
+USE_H1_FILTER = False  # MT5 OFF
 
 # Persistent & runtime state
 balance = 20.0
@@ -105,12 +108,10 @@ EMOJI_PATTERN = re.compile(
     flags=re.UNICODE,
 )
 
-
 def strip_emojis(text: str) -> str:
   cleaned = EMOJI_PATTERN.sub("", text)
   cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
   return cleaned.strip()
-
 
 def reset_sweep_to_balance(new_balance: float, custom_base: float | None = None) -> None:
   global balance, sweep_base, last_alerted_target
@@ -120,7 +121,6 @@ def reset_sweep_to_balance(new_balance: float, custom_base: float | None = None)
   sweep_base = base
   last_alerted_target = 0.0
   save()
-
 
 def load():
   global history, balance, sweep_base, last_alerted_target, standard_alerted
@@ -152,7 +152,6 @@ def load():
     except Exception as e:
       logging.error(f"Load error: {e}")
 
-
 def save():
   try:
     with open("history.json", "w") as f:
@@ -178,9 +177,7 @@ def save():
   except Exception as e:
     logging.error(f"Save error: {e}")
 
-
 load()
-
 
 def get_primary_chat_id():
   if authorized:
@@ -191,7 +188,6 @@ def get_primary_chat_id():
     except ValueError:
       return TELEGRAM_CHAT_ID
   return None
-
 
 def new_day():
   global today, day_start, firm_halted, firm_reason, halted, per_losses
@@ -206,7 +202,6 @@ def new_day():
       per_losses[k] = 0
     save()
 
-
 def check_firm():
   global firm_halted, firm_reason, bot_active
   new_day()
@@ -217,7 +212,6 @@ def check_firm():
     save()
     return True
   return False
-
 
 def get_sweep_alert():
   global last_alerted_target, sweep_base
@@ -231,7 +225,6 @@ def get_sweep_alert():
     return target, sweep_amt, retain_amt
   return None
 
-
 def check_standard_milestone():
   global standard_alerted
   if balance >= STANDARD_TARGET and not standard_alerted:
@@ -239,7 +232,6 @@ def check_standard_milestone():
     save()
     return True
   return False
-
 
 def calc_winrate(period="weekly"):
   now = datetime.datetime.now(datetime.timezone.utc)
@@ -267,7 +259,6 @@ def calc_winrate(period="weekly"):
   rate = (wins / total * 100.0) if total > 0 else 0.0
   return wins, losses, total, rate, round(net_pnl, 2)
 
-
 def record(ticker, outcome, pnl):
   global balance
   new_day()
@@ -283,7 +274,6 @@ def record(ticker, outcome, pnl):
   save()
   return per_losses.get(ticker, 0)
 
-
 def is_cooldown_active(ticker: str) -> bool:
   last_close = last_trade_close_ts.get(ticker)
   if not last_close:
@@ -291,13 +281,11 @@ def is_cooldown_active(ticker: str) -> bool:
   elapsed_min = (time.time() - float(last_close)) / 60.0
   return elapsed_min < COOLDOWN_MINUTES
 
-
 def is_repeat_direction_blocked(ticker: str, sig: str, z_now: float) -> bool:
   prev_side = last_trade_side.get(ticker)
   if prev_side == sig and abs(z_now) > Z_RESET_THRESHOLD:
     return True
   return False
-
 
 def calc_lot(ticker, sl_dist):
   risk_dollars = balance * RISK_PCT
@@ -314,7 +302,6 @@ def calc_lot(ticker, sl_dist):
     return 0.01
   return max(round(risk_dollars / rpl, 2), 0.01)
 
-
 def estimate_spread_price(ticker: str, close_p: float, atr: float) -> float:
   if atr <= 0 or close_p <= 0:
     return 0.0
@@ -323,7 +310,6 @@ def estimate_spread_price(ticker: str, close_p: float, atr: float) -> float:
   if ticker == "JPY=X":
     return 0.002
   return 0.00002
-
 
 def fetch(ticker, interval="15m", period="10d"):
   try:
@@ -361,10 +347,9 @@ def fetch(ticker, interval="15m", period="10d"):
     logging.error(f"Fetch error ({ticker}): {e}")
     return None
 
-
 def get_signal(ticker):
+  # MT5 uses M15 only when USE_H1_FILTER=False, so Telegram does same
   df15 = fetch(ticker, "15m", "10d")
-  df1h = fetch(ticker, "60m", "60d")
   if df15 is None or len(df15) < Z_WINDOW + 2:
     return None
 
@@ -384,48 +369,49 @@ def get_signal(ticker):
   if atr <= 0:
     return None
 
-  rule1 = adx < ADX_MAX
-  rule2 = adx <= adx_prev
+  # ===== MT5 LOGIC - EXACT =====
+  # MT5: z_signal_ok = (abs(z) > thresh) and z_hook_ok
+  # z_hook_ok = True when REQUIRE_Z_HOOK=False, so hook is ignored
+  # MT5: regime_ok = falling_adx_ok and not strong_trend
+  # falling_adx_ok = True when REQUIRE_FALLING_ADX=False
+  # strong_trend = adx >= ADX_CAP (25.0)
+  # So regime_ok = adx < 25.0 only
+  # MT5: atr_stretch is calculated but NEVER blocks when MIN_ATR_STRETCH=0.0
+  # MT5: spread_ok = True when MAX_SPREAD_ATR_PCT=0.0
+  # MT5: h1_ok = True when USE_H1_FILTER=False
+  # MT5 does NOT have Telegram's extra SMA200 filter - removed to match
   atr_stretch = abs(close_p - sma50) / atr if atr > 0 else 0.0
-  rule3 = atr_stretch >= ATR_STRETCH_MIN
-  rule4 = abs(z) < abs(z_prev)
-  rule5 = abs(z) >= Z_THRESHOLD and abs(z_prev) >= Z_THRESHOLD
 
-  if not (rule1 and rule2 and rule3 and rule4 and rule5):
+  # Rule 1: Z only - MT5 style: > 2.0, not >=, no prev check
+  rule_z = abs(z) > Z_THRESHOLD
+  # Rule 2: ADX < 25.0 - MT5 strong_trend check
+  rule_adx = adx < ADX_MAX
+
+  # These are OFF in MT5, kept as variables only for display, never block:
+  # rule_hook = abs(z) < abs(z_prev)  # OFF
+  # rule_falling = adx <= adx_prev  # OFF
+  # rule_stretch = atr_stretch >= 1.2  # OFF, MIN=0.0
+  # rule_h1 = True  # OFF
+
+  if not (rule_z and rule_adx):
     return None
 
   sig = None
-  if z <= -Z_THRESHOLD:
+  if z < -Z_THRESHOLD:
     sig = "BUY"
-  elif z >= Z_THRESHOLD:
+  elif z > Z_THRESHOLD:
     sig = "SELL"
   if not sig:
     return None
 
-  spread_price = estimate_spread_price(ticker, close_p, atr)
-  spread_atr_pct = (spread_price / atr) * 100.0
-  if spread_atr_pct > MAX_SPREAD_ATR_PCT:
-    return None
-
+  # Spread - OFF in MT5, so skip block
+  # Cooldown - MT5 60 min
   if is_cooldown_active(ticker):
     return None
   if is_repeat_direction_blocked(ticker, sig, z):
     return None
 
-  if sig == "SELL" and close_p > sma200 and sma50 > sma200:
-    return None
-  if sig == "BUY" and close_p < sma200 and sma50 < sma200:
-    return None
-
-  if df1h is not None and len(df1h) > 50:
-    h = df1h.iloc[-2]
-    hz = float(h["z_score"]) if pd.notna(h["z_score"]) else 0.0
-    hsma200 = float(h["sma200"]) if pd.notna(h["sma200"]) else close_p
-    hclose = float(h["Close"])
-    if sig == "BUY" and hclose < hsma200 and hz > 1.0:
-      return None
-    if sig == "SELL" and hclose > hsma200 and hz < -1.0:
-      return None
+  # NO SMA200 filter, NO H1 filter - to match MT5
 
   sl_dist = atr * ATR_SL_MULT
   be_dist = atr * ATR_BE_MULT
@@ -463,7 +449,6 @@ def get_signal(ticker):
       "atr_stretch": round(atr_stretch, 2),
   }
 
-
 def format_channel_text(raw_text: str) -> str:
   no_emoji = strip_emojis(raw_text)
   lines = []
@@ -496,9 +481,7 @@ def format_channel_text(raw_text: str) -> str:
 
   return "\n".join(formatted_lines).strip()
 
-
 flask_app = Flask(__name__)
-
 
 @flask_app.route("/")
 @flask_app.route("/health")
@@ -519,7 +502,6 @@ def health():
       200,
   )
 
-
 def ping_loop():
   url = os.environ.get(
       "RENDER_EXTERNAL_URL", "https://signal-bot-t8ud.onrender.com/health"
@@ -531,12 +513,10 @@ def ping_loop():
       pass
     time.sleep(180)
 
-
 def run_flask():
   flask_app.run(
       host="0.0.0.0", port=int(os.environ.get("PORT", 10000)), use_reloader=False
   )
-
 
 async def btn_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
   q = update.callback_query
@@ -551,26 +531,23 @@ async def btn_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await q.edit_message_reply_markup(reply_markup=None)
     await q.message.reply_text("Posted to channel.", parse_mode="Markdown")
 
-
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
   if context.args and context.args[0] == BOT_PASSCODE:
     authorized.add(update.effective_user.id)
     save()
-    tier = "Tier 1 (6 Pairs)" if balance < TIER2_THRESHOLD else "Tier 2 (+BTCUSD)"
+    tier = "Tier 1 (4 Pairs)" if balance < TIER2_THRESHOLD else "Tier 2 (+BTCUSD)"
     await update.message.reply_text(
-        f"🔓 *AURA QUANTUM Ready - Blueprint*\n"
+        f"🔓 *AURA QUANTUM Ready - MT5 Match*\n"
         f"Bal: `${balance:.2f}` | Base: `${sweep_base:.2f}` | Next"
         f" {SWEEP_MULTIPLIER:g}x:"
         f" `${sweep_base * SWEEP_MULTIPLIER:.2f}`\n"
-        f"Tier: `{tier}` | Risk: `1%` | Z: `2.0` | ADX: `<{ADX_MAX:g}` | Stretch:"
-        f" `{ATR_STRETCH_MIN:g}`",
+        f"Tier: `{tier}` | Risk: `1%` | Z: `>2.0` | ADX: `<25` | Hook: `OFF` | H1: `OFF` | Stretch: `OFF`",
         parse_mode="Markdown",
     )
   else:
     await update.message.reply_text(
         "🔒 Use `/start [PASSCODE]`", parse_mode="Markdown"
     )
-
 
 async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
   if update.effective_user.id not in authorized:
@@ -598,7 +575,6 @@ async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
       parse_mode="Markdown",
   )
 
-
 async def winrate_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
   if update.effective_user.id not in authorized:
     return
@@ -614,14 +590,12 @@ async def winrate_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
       parse_mode="Markdown",
   )
 
-
 async def off_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
   global bot_active
   if update.effective_user.id not in authorized:
     return
   bot_active = False
   await update.message.reply_text("⏸ AURA QUANTUM paused.", parse_mode="Markdown")
-
 
 async def on_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
   global bot_active
@@ -634,7 +608,6 @@ async def on_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     return
   bot_active = True
   await update.message.reply_text("▶️ AURA QUANTUM active.", parse_mode="Markdown")
-
 
 async def reset_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
   global bot_active, firm_halted, firm_reason, halted, per_losses, day_start, active_trades, last_alerted_target, last_trade_close_ts, last_trade_side, sweep_base
@@ -659,7 +632,6 @@ async def reset_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
       f" `${sweep_base * SWEEP_MULTIPLIER:.2f}`.",
       parse_mode="Markdown",
   )
-
 
 async def balance_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
   if update.effective_user.id not in authorized:
@@ -686,7 +658,6 @@ async def balance_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f" Next {SWEEP_MULTIPLIER:g}x: `${sweep_base * SWEEP_MULTIPLIER:.2f}`",
         parse_mode="Markdown",
     )
-
 
 async def sweep_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
   global balance, sweep_base, last_alerted_target
@@ -722,7 +693,6 @@ async def sweep_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
   except Exception as e:
     await update.message.reply_text(f"Error: {e}", parse_mode="Markdown")
-
 
 async def clear_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
   if update.effective_user.id not in authorized:
@@ -782,7 +752,6 @@ async def clear_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
   except Exception as e:
     await update.message.reply_text(f"Error: {e}", parse_mode="Markdown")
 
-
 async def heartbeat(app):
   while True:
     await asyncio.sleep(10800)
@@ -798,7 +767,6 @@ async def heartbeat(app):
           ),
           parse_mode="Markdown",
       )
-
 
 async def trade_monitor_loop(app):
   while True:
@@ -856,7 +824,6 @@ async def trade_monitor_loop(app):
     except Exception as e:
       logging.error(f"Monitor error: {e}")
     await asyncio.sleep(20)
-
 
 async def signal_loop(app):
   while True:
@@ -941,12 +908,10 @@ async def signal_loop(app):
       await asyncio.sleep(10)
     await asyncio.sleep(15)
 
-
 async def post_init(app):
   asyncio.create_task(signal_loop(app))
   asyncio.create_task(trade_monitor_loop(app))
   asyncio.create_task(heartbeat(app))
-
 
 def main():
   loop = asyncio.new_event_loop()
@@ -977,7 +942,6 @@ def main():
 
   logging.info("AURA QUANTUM Blueprint Bot running.")
   app.run_polling(drop_pending_updates=True, close_loop=False)
-
 
 if __name__ == "__main__":
   main()
