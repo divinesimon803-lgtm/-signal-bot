@@ -66,23 +66,24 @@ Z_WINDOW = 50
 Z_THRESHOLD = 2.0
 Z_RESET_THRESHOLD = 1.0
 ADX_MAX = 25.0
-ATR_STRETCH_MIN = 0.0  # OFF in MT5
-MAX_SPREAD_ATR_PCT = 0.0  # OFF in MT5
-COOLDOWN_MINUTES = 60  # MT5 COOLDOWN_MINUTES
-POST_TRADE_COOLDOWN = 60  # same as COOLDOWN for Telegram single timer
+ATR_STRETCH_MIN = 0.0
+MAX_SPREAD_ATR_PCT = 0.0
+COOLDOWN_MINUTES = 60
+POST_TRADE_COOLDOWN = 60
 ATR_SL_MULT = 1.5
 ATR_BE_MULT = 1.0
 RR_MULT = 2.0
 RISK_PCT = 0.01
 MAX_LOSSES_PER_PAIR = 5
 MAX_DAILY_DD_PCT = 0.05
-REQUIRE_Z_HOOK = False  # MT5 OFF
-REQUIRE_FALLING_ADX = False  # MT5 OFF
-USE_H1_FILTER = False  # MT5 OFF
+REQUIRE_Z_HOOK = False
+REQUIRE_FALLING_ADX = False
+USE_H1_FILTER = False
 
 # Persistent & runtime state
 balance = 20.0
 sweep_base = 20.0
+account_mode = "CENT"
 last_alerted_target = 0.0
 standard_alerted = False
 bot_active = True
@@ -113,19 +114,49 @@ def strip_emojis(text: str) -> str:
   cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
   return cleaned.strip()
 
-def reset_sweep_to_balance(new_balance: float, custom_base: float | None = None) -> None:
-  global balance, sweep_base, last_alerted_target
+def parse_money_arg(raw: str) -> tuple[float, str]:
+  """Parse /balance, /sweep, /clear amounts.
+  '2000c' / '2000C' / '2000cent' -> cents -> dollars (20.00), mode CENT
+  '20' / '20.00' / '$20' -> dollars, mode STANDARD (unless already CENT and value small, caller decides)
+  Returns (dollars, 'CENT'|'STANDARD'|'')
+  """
+  s = str(raw or "").strip().lower().replace("$", "").replace(",", "")
+  if not s:
+    raise ValueError("empty amount")
+  is_cent = False
+  if s.endswith("cents"):
+    s = s[:-5]
+    is_cent = True
+  elif s.endswith("cent"):
+    s = s[:-4]
+    is_cent = True
+  elif s.endswith("c"):
+    s = s[:-1]
+    is_cent = True
+  val = float(s)
+  if is_cent:
+    return round(val / 100.0, 2), "CENT"
+  return round(val, 2), "STANDARD"
+
+def fmt_money(dollars: float) -> str:
+  cents = int(round(float(dollars) * 100))
+  return f"${float(dollars):.2f} ({cents}c)"
+
+def reset_sweep_to_balance(new_balance: float, custom_base: float | None = None, mode: str | None = None) -> None:
+  global balance, sweep_base, last_alerted_target, account_mode
   bal = round(max(0.0, float(new_balance)), 2)
   base = round(max(0.0, float(custom_base if custom_base is not None else bal)), 2)
   balance = bal
   sweep_base = base
   last_alerted_target = 0.0
+  if mode:
+    account_mode = mode
   save()
 
 def load():
   global history, balance, sweep_base, last_alerted_target, standard_alerted
   global day_start, per_losses, halted, active_trades, authorized
-  global last_trade_close_ts, last_trade_side
+  global last_trade_close_ts, last_trade_side, account_mode
   if os.path.exists("history.json"):
     try:
       with open("history.json", "r") as f:
@@ -134,6 +165,7 @@ def load():
         balance = float(d.get("balance", 20.0))
         raw_base = d.get("sweep_base")
         sweep_base = float(raw_base) if raw_base is not None else balance
+        account_mode = str(d.get("account_mode", "CENT"))
         last_alerted_target = float(d.get("last_alerted_target", 0.0))
         standard_alerted = bool(d.get("standard_alerted", False))
         day_start = float(d.get("day_start", balance))
@@ -161,6 +193,7 @@ def save():
               "history": history,
               "balance": balance,
               "sweep_base": sweep_base,
+              "account_mode": account_mode,
               "last_alerted_target": last_alerted_target,
               "standard_alerted": standard_alerted,
               "day_start": day_start,
@@ -348,14 +381,11 @@ def fetch(ticker, interval="15m", period="10d"):
     return None
 
 def get_signal(ticker):
-  # MT5 uses M15 only when USE_H1_FILTER=False, so Telegram does same
   df15 = fetch(ticker, "15m", "10d")
   if df15 is None or len(df15) < Z_WINDOW + 2:
     return None
-
   c = df15.iloc[-2]
   p = df15.iloc[-3]
-
   close_p = float(c["Close"])
   z = float(c["z_score"]) if pd.notna(c["z_score"]) else 0.0
   z_prev = float(p["z_score"]) if pd.notna(p["z_score"]) else z
@@ -365,37 +395,13 @@ def get_signal(ticker):
   adx = float(c["adx"]) if pd.notna(c["adx"]) else 15.0
   adx_prev = float(p["adx"]) if pd.notna(p["adx"]) else adx
   candle = str(pd.to_datetime(df15.index[-2]))
-
   if atr <= 0:
     return None
-
-  # ===== MT5 LOGIC - EXACT =====
-  # MT5: z_signal_ok = (abs(z) > thresh) and z_hook_ok
-  # z_hook_ok = True when REQUIRE_Z_HOOK=False, so hook is ignored
-  # MT5: regime_ok = falling_adx_ok and not strong_trend
-  # falling_adx_ok = True when REQUIRE_FALLING_ADX=False
-  # strong_trend = adx >= ADX_CAP (25.0)
-  # So regime_ok = adx < 25.0 only
-  # MT5: atr_stretch is calculated but NEVER blocks when MIN_ATR_STRETCH=0.0
-  # MT5: spread_ok = True when MAX_SPREAD_ATR_PCT=0.0
-  # MT5: h1_ok = True when USE_H1_FILTER=False
-  # MT5 does NOT have Telegram's extra SMA200 filter - removed to match
   atr_stretch = abs(close_p - sma50) / atr if atr > 0 else 0.0
-
-  # Rule 1: Z only - MT5 style: > 2.0, not >=, no prev check
   rule_z = abs(z) > Z_THRESHOLD
-  # Rule 2: ADX < 25.0 - MT5 strong_trend check
   rule_adx = adx < ADX_MAX
-
-  # These are OFF in MT5, kept as variables only for display, never block:
-  # rule_hook = abs(z) < abs(z_prev)  # OFF
-  # rule_falling = adx <= adx_prev  # OFF
-  # rule_stretch = atr_stretch >= 1.2  # OFF, MIN=0.0
-  # rule_h1 = True  # OFF
-
   if not (rule_z and rule_adx):
     return None
-
   sig = None
   if z < -Z_THRESHOLD:
     sig = "BUY"
@@ -403,20 +409,13 @@ def get_signal(ticker):
     sig = "SELL"
   if not sig:
     return None
-
-  # Spread - OFF in MT5, so skip block
-  # Cooldown - MT5 60 min
   if is_cooldown_active(ticker):
     return None
   if is_repeat_direction_blocked(ticker, sig, z):
     return None
-
-  # NO SMA200 filter, NO H1 filter - to match MT5
-
   sl_dist = atr * ATR_SL_MULT
   be_dist = atr * ATR_BE_MULT
   tp_dist = sl_dist * RR_MULT
-
   if ticker == "JPY=X":
     decimals = 2
     sl_dist = max(sl_dist, 0.02)
@@ -426,11 +425,9 @@ def get_signal(ticker):
   else:
     decimals = 4
     sl_dist = max(sl_dist, 0.0002)
-
   entry = round(close_p, decimals)
   sl = round(entry - sl_dist, decimals) if sig == "BUY" else round(entry + sl_dist, decimals)
   tp = round(entry + tp_dist, decimals) if sig == "BUY" else round(entry - tp_dist, decimals)
-
   score = min(abs(z) * 40.0, 99.0)
   return {
       "sig": sig,
@@ -462,12 +459,9 @@ def format_channel_text(raw_text: str) -> str:
     s = s.strip(" |")
     if s:
       lines.append(s)
-
   formatted_lines = []
   for line in lines:
-    m = re.match(
-        r"^SL\s+`?([^`\s|]+)`?\s*\|\s*TP\s+`?([^`\s|]+)`?$", line
-    )
+    m = re.match(r"^SL\s+`?([^`\s|]+)`?\s*\|\s*TP\s+`?([^`\s|]+)`?$", line)
     if m:
       sl_val, tp_val = m.group(1), m.group(2)
       formatted_lines.append(f"SL: <code>{sl_val}</code>")
@@ -478,7 +472,6 @@ def format_channel_text(raw_text: str) -> str:
       formatted_lines.append(f"Entry: <code>{m_entry.group(1)}</code>")
       continue
     formatted_lines.append(line.replace("`", ""))
-
   return "\n".join(formatted_lines).strip()
 
 flask_app = Flask(__name__)
@@ -491,6 +484,8 @@ def health():
           "brand": "AURA QUANTUM",
           "status": "ACTIVE" if bot_active and not firm_halted else "PAUSED",
           "balance": balance,
+          "balance_cents": int(round(balance * 100)),
+          "account_mode": account_mode,
           "sweep_base": sweep_base,
           "next_sweep_target": round(sweep_base * SWEEP_MULTIPLIER, 2),
           "standard_milestone": STANDARD_TARGET,
@@ -503,9 +498,7 @@ def health():
   )
 
 def ping_loop():
-  url = os.environ.get(
-      "RENDER_EXTERNAL_URL", "https://signal-bot-t8ud.onrender.com/health"
-  )
+  url = os.environ.get("RENDER_EXTERNAL_URL", "https://signal-bot-t8ud.onrender.com/health")
   while True:
     try:
       requests.get(url, timeout=10)
@@ -514,20 +507,14 @@ def ping_loop():
     time.sleep(180)
 
 def run_flask():
-  flask_app.run(
-      host="0.0.0.0", port=int(os.environ.get("PORT", 10000)), use_reloader=False
-  )
+  flask_app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 10000)), use_reloader=False)
 
 async def btn_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
   q = update.callback_query
   await q.answer()
   if q.data == "post_to_channel":
     channel_msg = format_channel_text(q.message.text or "")
-    await context.bot.send_message(
-        chat_id=TELEGRAM_CHANNEL_ID,
-        text=channel_msg,
-        parse_mode=ParseMode.HTML,
-    )
+    await context.bot.send_message(chat_id=TELEGRAM_CHANNEL_ID, text=channel_msg, parse_mode=ParseMode.HTML)
     await q.edit_message_reply_markup(reply_markup=None)
     await q.message.reply_text("Posted to channel.", parse_mode="Markdown")
 
@@ -536,41 +523,28 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     authorized.add(update.effective_user.id)
     save()
     tier = "Tier 1 (4 Pairs)" if balance < TIER2_THRESHOLD else "Tier 2 (+BTCUSD)"
+    btc_note = "BTC: LOCKED (need $100 / 10000c)" if balance < TIER2_THRESHOLD else "BTC: UNLOCKED"
     await update.message.reply_text(
         f"🔓 *AURA QUANTUM Ready - MT5 Match*\n"
-        f"Bal: `${balance:.2f}` | Base: `${sweep_base:.2f}` | Next"
-        f" {SWEEP_MULTIPLIER:g}x:"
-        f" `${sweep_base * SWEEP_MULTIPLIER:.2f}`\n"
-        f"Tier: `{tier}` | Risk: `1%` | Z: `>2.0` | ADX: `<25` | Hook: `OFF` | H1: `OFF` | Stretch: `OFF`",
+        f"Account: `{account_mode}` | Bal: `{fmt_money(balance)}` | Base: `{fmt_money(sweep_base)}` | Next {SWEEP_MULTIPLIER:g}x: `{fmt_money(sweep_base * SWEEP_MULTIPLIER)}`\n"
+        f"Tier: `{tier}` | {btc_note} | Risk: `1%` | Z: `>2.0` | ADX: `<25`",
         parse_mode="Markdown",
     )
   else:
-    await update.message.reply_text(
-        "🔒 Use `/start [PASSCODE]`", parse_mode="Markdown"
-    )
+    await update.message.reply_text("🔒 Use `/start [PASSCODE]`", parse_mode="Markdown")
 
 async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
   if update.effective_user.id not in authorized:
     return
   state = "PAUSED" if not bot_active or firm_halted else "ACTIVE"
   halted_s = ", ".join(halted.keys()) if halted else "None"
-  tracked = (
-      ", ".join([
-          f"{t.get('label')}({'BE' if t.get('be_alerted') else 'WAIT'})"
-          for t in active_trades.values()
-      ])
-      if active_trades
-      else "None"
-  )
-  per = " | ".join(
-      [f"{TIER1[k]}:{v}/5" for k, v in per_losses.items() if k in TIER1]
-  )
+  tracked = ", ".join([f"{t.get('label')}({'BE' if t.get('be_alerted') else 'WAIT'})" for t in active_trades.values()]) if active_trades else "None"
+  per = " | ".join([f"{TIER1[k]}:{v}/5" for k, v in per_losses.items() if k in TIER1])
+  btc_status = "BTC: LOCKED" if balance < TIER2_THRESHOLD else "BTC: UNLOCKED"
   await update.message.reply_text(
-      f"📊 *AURA QUANTUM* `{state}` | Bal: `${balance:.2f}` | Day:"
-      f" `${day_start:.2f}`\n"
-      f"Sweep Base: `${sweep_base:.2f}` -> Target:"
-      f" `${sweep_base * SWEEP_MULTIPLIER:.2f}`\n"
-      f"Tracking: `{tracked}`\n"
+      f"📊 *AURA QUANTUM* `{state}` | `{account_mode}` | Bal: `{fmt_money(balance)}` | Day: `{fmt_money(day_start)}`\n"
+      f"Sweep Base: `{fmt_money(sweep_base)}` -> Target: `{fmt_money(sweep_base * SWEEP_MULTIPLIER)}`\n"
+      f"Tracking: `{tracked}` | {btc_status}\n"
       f"Losses: `{per}` | Halted: `{halted_s}`",
       parse_mode="Markdown",
   )
@@ -584,9 +558,7 @@ async def winrate_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
   wins, losses, total, rate, net_pnl = calc_winrate(mode)
   label = "Weekly" if mode == "weekly" else "Monthly"
   await update.message.reply_text(
-      f"📈 *AURA QUANTUM {label} Win Rate:* `{rate:.1f}%` (`{wins}W / {losses}L`,"
-      f" `{total}` trades)\nNet P&L: `{net_pnl:+.2f}` | Use `/winrate monthly`"
-      " or `/winrate weekly`.",
+      f"📈 *AURA QUANTUM {label} Win Rate:* `{rate:.1f}%` (`{wins}W / {losses}L`, `{total}` trades)\nNet P&L: `{fmt_money(net_pnl)}` | Use `/winrate monthly` or `/winrate weekly`.",
       parse_mode="Markdown",
   )
 
@@ -602,9 +574,7 @@ async def on_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
   if update.effective_user.id not in authorized:
     return
   if firm_halted:
-    await update.message.reply_text(
-        f"⚠️ {firm_reason}. Use `/reset`.", parse_mode="Markdown"
-    )
+    await update.message.reply_text(f"⚠️ {firm_reason}. Use `/reset`.", parse_mode="Markdown")
     return
   bot_active = True
   await update.message.reply_text("▶️ AURA QUANTUM active.", parse_mode="Markdown")
@@ -627,9 +597,7 @@ async def reset_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
   bot_active = True
   save()
   await update.message.reply_text(
-      f"🔄 AURA QUANTUM reset complete. Bal: `${balance:.2f}` | Base:"
-      f" `${sweep_base:.2f}` | Next {SWEEP_MULTIPLIER:g}x:"
-      f" `${sweep_base * SWEEP_MULTIPLIER:.2f}`.",
+      f"🔄 AURA QUANTUM reset complete. Bal: `{fmt_money(balance)}` | Base: `{fmt_money(sweep_base)}` | Next {SWEEP_MULTIPLIER:g}x: `{fmt_money(sweep_base * SWEEP_MULTIPLIER)}`.",
       parse_mode="Markdown",
   )
 
@@ -638,24 +606,26 @@ async def balance_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     return
   if context.args:
     try:
-      new_bal = round(float(context.args[0]), 2)
-      custom_base = round(float(context.args[1]), 2) if len(context.args) >= 2 else new_bal
-      reset_sweep_to_balance(new_bal, custom_base=custom_base)
+      new_bal, mode1 = parse_money_arg(context.args[0])
+      if len(context.args) >= 2:
+        custom_base, mode2 = parse_money_arg(context.args[1])
+        mode = mode1 if mode1 == "CENT" or mode2 == "CENT" else mode1
+        # If either arg used 'c', treat as CENT
+        if "c" in context.args[0].lower() or "c" in context.args[1].lower():
+          mode = "CENT"
+      else:
+        custom_base = new_bal
+        mode = mode1
+      reset_sweep_to_balance(new_bal, custom_base=custom_base, mode=mode)
       await update.message.reply_text(
-          f"💰 *AURA QUANTUM* Bal: `${balance:.2f}` | Sweep Base:"
-          f" `${sweep_base:.2f}` | Next {SWEEP_MULTIPLIER:g}x:"
-          f" `${sweep_base * SWEEP_MULTIPLIER:.2f}`",
+          f"💰 *AURA QUANTUM* `{account_mode}` Bal: `{fmt_money(balance)}` | Sweep Base: `{fmt_money(sweep_base)}` | Next {SWEEP_MULTIPLIER:g}x: `{fmt_money(sweep_base * SWEEP_MULTIPLIER)}`",
           parse_mode="Markdown",
       )
     except Exception:
-      await update.message.reply_text(
-          "Use: `/balance 40.00` (optional 2nd arg sets sweep base)",
-          parse_mode="Markdown",
-      )
+      await update.message.reply_text("Use: `/balance 2000c` for Cent, or `/balance 20` for Standard", parse_mode="Markdown")
   else:
     await update.message.reply_text(
-        f"💰 *AURA QUANTUM* Bal: `${balance:.2f}` | Base: `${sweep_base:.2f}` |"
-        f" Next {SWEEP_MULTIPLIER:g}x: `${sweep_base * SWEEP_MULTIPLIER:.2f}`",
+        f"💰 *AURA QUANTUM* `{account_mode}` Bal: `{fmt_money(balance)}` | Base: `{fmt_money(sweep_base)}` | Next {SWEEP_MULTIPLIER:g}x: `{fmt_money(sweep_base * SWEEP_MULTIPLIER)}`",
         parse_mode="Markdown",
     )
 
@@ -664,31 +634,19 @@ async def sweep_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
   if update.effective_user.id not in authorized:
     return
   if not context.args:
-    await update.message.reply_text(
-        "Use: `/sweep 20.00` after withdrawing profit.", parse_mode="Markdown"
-    )
+    await update.message.reply_text("Use: `/sweep 1000c` for Cent, or `/sweep 10` for Standard.", parse_mode="Markdown")
     return
   try:
-    swept = round(float(context.args[0]), 2)
+    swept, _ = parse_money_arg(context.args[0])
     if swept <= 0 or swept >= balance:
-      await update.message.reply_text(
-          "Sweep amount must be greater than 0 and less than current balance.",
-          parse_mode="Markdown",
-      )
+      await update.message.reply_text("Sweep amount must be greater than 0 and less than current balance.", parse_mode="Markdown")
       return
     new_bal = round(balance - swept, 2)
-    reset_sweep_to_balance(new_bal, custom_base=new_bal)
-    history.append({
-        "type": "SWEEP",
-        "swept": swept,
-        "new_base": sweep_base,
-        "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-    })
+    reset_sweep_to_balance(new_bal, custom_base=new_bal, mode=account_mode)
+    history.append({"type": "SWEEP", "swept": swept, "new_base": sweep_base, "ts": datetime.datetime.now(datetime.timezone.utc).isoformat()})
     save()
     await update.message.reply_text(
-        f"✅ *AURA QUANTUM* Swept `${swept:.2f}` | Retained Base:"
-        f" `${sweep_base:.2f}` | Next {SWEEP_MULTIPLIER:g}x Target:"
-        f" `${sweep_base * SWEEP_MULTIPLIER:.2f}`",
+        f"✅ *AURA QUANTUM* Swept `{fmt_money(swept)}` | Retained Base: `{fmt_money(sweep_base)}` | Next {SWEEP_MULTIPLIER:g}x Target: `{fmt_money(sweep_base * SWEEP_MULTIPLIER)}`",
         parse_mode="Markdown",
     )
   except Exception as e:
@@ -703,34 +661,21 @@ async def clear_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if len(args) >= 3 and args[0].upper() in MAP:
       ticker = MAP[args[0].upper()]
       outcome = args[1].upper()
-      pnl = float(args[2])
+      pnl, _ = parse_money_arg(args[2])
     elif len(args) >= 2:
       outcome = args[0].upper()
-      pnl = float(args[1])
+      pnl, _ = parse_money_arg(args[1])
     else:
-      await update.message.reply_text(
-          "Use: `/clear EURUSD WIN 0.40` or `/clear EURUSD LOSS -0.20`",
-          parse_mode="Markdown",
-      )
+      await update.message.reply_text("Use: `/clear EURUSD WIN 40c` (Cent) or `/clear EURUSD WIN 0.40` (Standard)", parse_mode="Markdown")
       return
-
     signed_pnl = -abs(pnl) if outcome == "LOSS" else abs(pnl)
     cnt = record(ticker, outcome, signed_pnl)
     if ticker in active_trades:
       del active_trades[ticker]
-    history.append({
-        "ticker": ticker,
-        "outcome": outcome,
-        "pnl": signed_pnl,
-        "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-    })
+    history.append({"ticker": ticker, "outcome": outcome, "pnl": signed_pnl, "ts": datetime.datetime.now(datetime.timezone.utc).isoformat()})
     save()
-
     label = MAP_REV.get(ticker, ticker)
-    msg = (
-        f"📝 *AURA QUANTUM — {label}* `{outcome}` (`{signed_pnl:+.2f}`) |"
-        f" Bal: `${balance:.2f}` | Losses: `{cnt}/5`"
-    )
+    msg = f"📝 *AURA QUANTUM — {label}* `{outcome}` (`{fmt_money(signed_pnl)}`) | Bal: `{fmt_money(balance)}` | Losses: `{cnt}/5`"
     if ticker in halted:
       msg += f"\n🛑 *{label}* halted (5 losses)."
     if firm_halted:
@@ -738,16 +683,9 @@ async def clear_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     alert = get_sweep_alert()
     if alert:
       target, sweep_amt, retain_amt = alert
-      msg += (
-          f"\n💎 *{SWEEP_MULTIPLIER:g}X TARGET `${target:.2f}` HIT* — Sweep"
-          f" `${sweep_amt:.2f}`, retain `${retain_amt:.2f}`. Run `/sweep"
-          f" {sweep_amt:.2f}`."
-      )
+      msg += f"\n💎 *{SWEEP_MULTIPLIER:g}X TARGET `{fmt_money(target)}` HIT* — Sweep `{fmt_money(sweep_amt)}`, retain `{fmt_money(retain_amt)}`. Run `/sweep {int(round(sweep_amt*100))}c` if Cent, or `/sweep {sweep_amt:.2f}` if Standard."
     if check_standard_milestone():
-      msg += (
-          "\n🏆 *100,000 CENT ($1,000) MILESTONE REACHED* — Ready to transition"
-          " to Standard account."
-      )
+      msg += "\n🏆 *100,000 CENT ($1,000) MILESTONE REACHED* — Ready to transition to Standard account."
     await update.message.reply_text(msg, parse_mode="Markdown")
   except Exception as e:
     await update.message.reply_text(f"Error: {e}", parse_mode="Markdown")
@@ -757,16 +695,7 @@ async def heartbeat(app):
     await asyncio.sleep(10800)
     chat_id = get_primary_chat_id()
     if bot_active and chat_id:
-      await app.bot.send_message(
-          chat_id=chat_id,
-          text=(
-              f"💓 *AURA QUANTUM* Bal: `${balance:.2f}` | Base:"
-              f" `${sweep_base:.2f}` -> {SWEEP_MULTIPLIER:g}x:"
-              f" `${sweep_base * SWEEP_MULTIPLIER:.2f}` | Active:"
-              f" `{len(active_trades)}`"
-          ),
-          parse_mode="Markdown",
-      )
+      await app.bot.send_message(chat_id=chat_id, text=f"💓 *AURA QUANTUM* `{account_mode}` Bal: `{fmt_money(balance)}` | Base: `{fmt_money(sweep_base)}` -> {SWEEP_MULTIPLIER:g}x: `{fmt_money(sweep_base * SWEEP_MULTIPLIER)}` | Active: `{len(active_trades)}`", parse_mode="Markdown")
 
 async def trade_monitor_loop(app):
   while True:
@@ -794,15 +723,7 @@ async def trade_monitor_loop(app):
             be_price = entry
             trade["current_sl"] = be_price
             changed = True
-            await app.bot.send_message(
-                chat_id=chat_id,
-                text=(
-                    f"🛡 *AURA QUANTUM — {trade['label']}* +{ATR_BE_MULT:g}x"
-                    f" ATR reached — Move SL to breakeven"
-                    f" `{be_price:.{decimals}f}`."
-                ),
-                parse_mode="Markdown",
-            )
+            await app.bot.send_message(chat_id=chat_id, text=f"🛡 *AURA QUANTUM — {trade['label']}* +{ATR_BE_MULT:g}x ATR reached — Move SL to breakeven `{be_price:.{decimals}f}`.", parse_mode="Markdown")
         elif sig == "SELL":
           favorable_move = entry - current_price
           if not trade.get("be_alerted") and favorable_move >= be_dist:
@@ -810,15 +731,7 @@ async def trade_monitor_loop(app):
             be_price = entry
             trade["current_sl"] = be_price
             changed = True
-            await app.bot.send_message(
-                chat_id=chat_id,
-                text=(
-                    f"🛡 *AURA QUANTUM — {trade['label']}* +{ATR_BE_MULT:g}x"
-                    f" ATR reached — Move SL to breakeven"
-                    f" `{be_price:.{decimals}f}`."
-                ),
-                parse_mode="Markdown",
-            )
+            await app.bot.send_message(chat_id=chat_id, text=f"🛡 *AURA QUANTUM — {trade['label']}* +{ATR_BE_MULT:g}x ATR reached — Move SL to breakeven `{be_price:.{decimals}f}`.", parse_mode="Markdown")
       if changed:
         save()
     except Exception as e:
@@ -836,29 +749,13 @@ async def signal_loop(app):
       alert = get_sweep_alert()
       if alert and chat_id:
         target, sweep_amt, retain_amt = alert
-        await app.bot.send_message(
-            chat_id=chat_id,
-            text=(
-                f"💎 *AURA QUANTUM {SWEEP_MULTIPLIER:g}X TARGET"
-                f" `${target:.2f}` HIT* — Sweep `${sweep_amt:.2f}`, retain"
-                f" `${retain_amt:.2f}`. Run `/sweep {sweep_amt:.2f}`."
-            ),
-            parse_mode="Markdown",
-        )
+        sweep_cmd_text = f"/sweep {int(round(sweep_amt*100))}c" if account_mode == "CENT" else f"/sweep {sweep_amt:.2f}"
+        await app.bot.send_message(chat_id=chat_id, text=f"💎 *AURA QUANTUM {SWEEP_MULTIPLIER:g}X TARGET `{fmt_money(target)}` HIT* — Sweep `{fmt_money(sweep_amt)}`, retain `{fmt_money(retain_amt)}`. Run `{sweep_cmd_text}`.", parse_mode="Markdown")
       if check_standard_milestone() and chat_id:
-        await app.bot.send_message(
-            chat_id=chat_id,
-            text=(
-                "🏆 *AURA QUANTUM: 100,000 CENT ($1,000) MILESTONE REACHED* —"
-                " Ready to transition to Standard account."
-            ),
-            parse_mode="Markdown",
-        )
-
+        await app.bot.send_message(chat_id=chat_id, text="🏆 *AURA QUANTUM: 100,000 CENT ($1,000) MILESTONE REACHED* — Ready to transition to Standard account.", parse_mode="Markdown")
       assets = dict(TIER1)
       if balance >= TIER2_THRESHOLD:
         assets[BTC] = "BTCUSD"
-
       for ticker, label in assets.items():
         if ticker in halted or ticker in active_trades:
           continue
@@ -873,36 +770,12 @@ async def signal_loop(app):
           last_trade_side[ticker] = data["sig"]
           lot = calc_lot(ticker, data["sl_dist"])
           icon = "🟢" if data["sig"] == "BUY" else "🔴"
-
-          active_trades[ticker] = {
-              "label": label,
-              "sig": data["sig"],
-              "entry": data["entry"],
-              "tp": data["tp"],
-              "current_sl": data["sl"],
-              "be_dist": data["be_dist"],
-              "decimals": data["decimals"],
-              "be_alerted": False,
-          }
+          active_trades[ticker] = {"label": label, "sig": data["sig"], "entry": data["entry"], "tp": data["tp"], "current_sl": data["sl"], "be_dist": data["be_dist"], "decimals": data["decimals"], "be_alerted": False}
           save()
-
-          text = (
-              f"⚡ *AURA QUANTUM — {label}* `{data['sig']}` {icon} |"
-              f" Score `{data['score']:.0f}`\n"
-              f"Entry `{data['entry']}` | Lot `{lot}`\n"
-              f"SL `{data['sl']}` | TP `{data['tp']}`\n"
-              f"Z `{data['z']}` | ADX `{data['adx']}` | Stretch `{data['atr_stretch']}`"
-          )
-          kb = InlineKeyboardMarkup([[
-              InlineKeyboardButton("Post Signal", callback_data="post_to_channel")
-          ]])
+          text = f"⚡ *AURA QUANTUM — {label}* `{data['sig']}` {icon} | Score `{data['score']:.0f}`\nEntry `{data['entry']}` | Lot `{lot}`\nSL `{data['sl']}` | TP `{data['tp']}`\nZ `{data['z']}` | ADX `{data['adx']}` | Stretch `{data['atr_stretch']}`"
+          kb = InlineKeyboardMarkup([[InlineKeyboardButton("Post Signal", callback_data="post_to_channel")]])
           if chat_id:
-            await app.bot.send_message(
-                chat_id=chat_id,
-                text=text,
-                parse_mode="Markdown",
-                reply_markup=kb,
-            )
+            await app.bot.send_message(chat_id=chat_id, text=text, parse_mode="Markdown", reply_markup=kb)
     except Exception as e:
       logging.error(f"Signal loop error: {e}")
       await asyncio.sleep(10)
@@ -917,15 +790,7 @@ def main():
   loop = asyncio.new_event_loop()
   asyncio.set_event_loop(loop)
   t_req = HTTPXRequest(connect_timeout=30.0, read_timeout=30.0)
-  app = (
-      ApplicationBuilder()
-      .token(TELEGRAM_TOKEN)
-      .request(t_req)
-      .post_init(post_init)
-      .concurrent_updates(False)
-      .build()
-  )
-
+  app = ApplicationBuilder().token(TELEGRAM_TOKEN).request(t_req).post_init(post_init).concurrent_updates(False).build()
   app.add_handler(CommandHandler("start", start_cmd))
   app.add_handler(CommandHandler("status", status_cmd))
   app.add_handler(CommandHandler("winrate", winrate_cmd))
@@ -936,10 +801,8 @@ def main():
   app.add_handler(CommandHandler("reset", reset_cmd))
   app.add_handler(CommandHandler("clear", clear_cmd))
   app.add_handler(CallbackQueryHandler(btn_handler))
-
   Thread(target=run_flask, daemon=True).start()
   Thread(target=ping_loop, daemon=True).start()
-
   logging.info("AURA QUANTUM Blueprint Bot running.")
   app.run_polling(drop_pending_updates=True, close_loop=False)
 
