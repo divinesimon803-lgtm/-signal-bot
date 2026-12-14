@@ -2,6 +2,7 @@ import asyncio
 import datetime
 import json
 import logging
+import math
 import os
 import re
 import time
@@ -37,11 +38,6 @@ if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID or not BOT_PASSCODE:
       " TELEGRAM_CHAT_ID, BOT_PASSCODE)."
   )
 
-# ===== AURA QUANTUM - TELEGRAM MATCHES MT5 =====
-# 14-DAY TEST: Exness Standard Demo $2000 - NOT Cent $20
-# MT5 Config: REQUIRE_Z_HOOK=False, REQUIRE_FALLING_ADX=False,
-# MIN_ATR_STRETCH=0.0, USE_H1_FILTER=False, MAX_SPREAD_ATR_PCT=0.0
-# COOLDOWN=60, ADX_CAP=25.0, Z=2.0, 4 PAIRS ONLY
 TIER1 = {
     "EURUSD=X": "EURUSD",
     "GBPUSD=X": "GBPUSD",
@@ -58,8 +54,6 @@ MAP = {
 }
 MAP_REV = {v: k for k, v in MAP.items()}
 
-# For $2000 Standard test: sweep target = 2000 x 1.5 = $3000
-# STANDARD_TARGET raised to 10000 so it doesn't fire fake milestone at $2000
 STANDARD_TARGET = 10000.0
 TIER2_THRESHOLD = 100.0
 SWEEP_MULTIPLIER = 1.5
@@ -82,7 +76,6 @@ REQUIRE_Z_HOOK = False
 REQUIRE_FALLING_ADX = False
 USE_H1_FILTER = False
 
-# Persistent & runtime state - 14-DAY STANDARD TEST $2000
 balance = 2000.0
 sweep_base = 2000.0
 last_alerted_target = 0.0
@@ -289,6 +282,15 @@ def is_repeat_direction_blocked(ticker: str, sig: str, z_now: float) -> bool:
     return True
   return False
 
+def _round_down_lot(raw: float, step: float = 0.01, min_lot: float = 0.01) -> float:
+  # FIX: Exness only accepts 2 decimals. 0.068 -> 0.06, never 0.068.
+  # Round DOWN so risk never goes above 1%.
+  if raw <= 0:
+    return min_lot
+  steps = math.floor(float(raw) / step)
+  out = round(steps * step, 2)
+  return max(out, min_lot)
+
 def calc_lot(ticker, sl_dist):
   risk_dollars = balance * RISK_PCT
   if sl_dist <= 0:
@@ -296,13 +298,15 @@ def calc_lot(ticker, sl_dist):
   if ticker == "JPY=X":
     pips = sl_dist / 0.01
   elif ticker == "BTC-USD":
-    return max(round(risk_dollars / sl_dist, 3), 0.001)
+    raw = risk_dollars / sl_dist
+    return _round_down_lot(raw, step=0.01, min_lot=0.01)
   else:
     pips = sl_dist * 10000
   rpl = pips * 10.0
   if rpl <= 0:
     return 0.01
-  return max(round(risk_dollars / rpl, 2), 0.01)
+  raw = risk_dollars / rpl
+  return _round_down_lot(raw, step=0.01, min_lot=0.01)
 
 def estimate_spread_price(ticker: str, close_p: float, atr: float) -> float:
   if atr <= 0 or close_p <= 0:
@@ -416,34 +420,38 @@ def get_signal(ticker):
   }
 
 def format_channel_text(raw_text: str) -> str:
-  no_emoji = strip_emojis(raw_text)
-  lines = []
-  for line in no_emoji.splitlines():
-    s = line.strip()
-    if not s:
-      continue
-    s = re.sub(r"\s*\|\s*Score\s+`?\d+`?", "", s)
-    s = re.sub(r"\s*\|\s*Lot\s+`?[^`\s]+`?", "", s)
-    s = re.sub(r"(?i)\bLot\s+`?[^`\s]+`?\s*\|?\s*", "", s)
-    s = s.strip(" |")
-    if s:
-      lines.append(s)
-  formatted_lines = []
-  for line in lines:
-    m = re.match(
-        r"^SL\s+`?([^`\s|]+)`?\s*\|\s*TP\s+`?([^`\s|]+)`?$", line
-    )
-    if m:
-      sl_val, tp_val = m.group(1), m.group(2)
-      formatted_lines.append(f"SL: <code>{sl_val}</code>")
-      formatted_lines.append(f"TP: <code>{tp_val}</code>")
-      continue
-    m_entry = re.match(r"^Entry\s+`?([^`\s|]+)`?$", line)
-    if m_entry:
-      formatted_lines.append(f"Entry: <code>{m_entry.group(1)}</code>")
-      continue
-    formatted_lines.append(line.replace("`", ""))
-  return "\n".join(formatted_lines).strip()
+  # FIX: Channel post = ONLY asset, direction, SL, TP. Nothing else.
+  # Example output:
+  # BTCUSD
+  # BUY
+  # SL: <code>46100.97</code>
+  # TP: <code>46982.64</code>
+  text = strip_emojis(raw_text or "")
+  asset = ""
+  direction = ""
+  sl_val = ""
+  tp_val = ""
+  m_asset = re.search(r"AURA QUANTUM\s*[—\-]\s*([A-Z]{6,7})", text)
+  if m_asset:
+    asset = m_asset.group(1).strip()
+  if not asset:
+    for cand in ["BTCUSD", "EURUSD", "GBPUSD", "USDJPY", "AUDUSD"]:
+      if cand in text:
+        asset = cand
+        break
+  if "BUY" in text.upper():
+    direction = "BUY"
+  elif "SELL" in text.upper():
+    direction = "SELL"
+  m_sl = re.search(r"SL\s+`?([0-9]+\.[0-9]+|[0-9]+)`?", text)
+  if m_sl:
+    sl_val = m_sl.group(1)
+  m_tp = re.search(r"TP\s+`?([0-9]+\.[0-9]+|[0-9]+)`?", text)
+  if m_tp:
+    tp_val = m_tp.group(1)
+  if not asset or not direction or not sl_val or not tp_val:
+    return ""
+  return f"{asset}\n{direction}\nSL: <code>{sl_val}</code>\nTP: <code>{tp_val}</code>"
 
 flask_app = Flask(__name__)
 
@@ -487,6 +495,9 @@ async def btn_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
   await q.answer()
   if q.data == "post_to_channel":
     channel_msg = format_channel_text(q.message.text or "")
+    if not channel_msg:
+      await q.message.reply_text("Could not parse signal for channel.", parse_mode="Markdown")
+      return
     await context.bot.send_message(
         chat_id=TELEGRAM_CHANNEL_ID,
         text=channel_msg,
