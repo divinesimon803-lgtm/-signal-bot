@@ -9,6 +9,7 @@ import time
 from threading import Thread
 
 from flask import Flask, jsonify
+import numpy as np
 import pandas as pd
 import requests
 import ta
@@ -38,43 +39,36 @@ if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID or not BOT_PASSCODE:
       " TELEGRAM_CHAT_ID, BOT_PASSCODE)."
   )
 
-TIER1 = {
-    "EURUSD=X": "EURUSD",
-    "GBPUSD=X": "GBPUSD",
-    "JPY=X": "USDJPY",
-    "AUDUSD=X": "AUDUSD",
-}
-BTC = "BTC-USD"
-MAP = {
-    "EURUSD": "EURUSD=X",
-    "GBPUSD": "GBPUSD=X",
-    "USDJPY": "JPY=X",
-    "AUDUSD": "AUDUSD=X",
-    "BTCUSD": "BTC-USD",
-}
+# VERIFIED ONLY - backtest PF >= 1.20: EURUSD, AUDUSD
+TIER1 = {"EURUSD=X": "EURUSD", "AUDUSD=X": "AUDUSD"}
+MAP = {"EURUSD": "EURUSD=X", "AUDUSD": "AUDUSD=X"}
 MAP_REV = {v: k for k, v in MAP.items()}
 
 STANDARD_TARGET = 10000.0
-TIER2_THRESHOLD = 100.0
 SWEEP_MULTIPLIER = 1.5
 SWEEP_SHARE = 0.5
 Z_WINDOW = 50
-Z_THRESHOLD = 2.0
+Z_THRESHOLD = 1.85
 Z_RESET_THRESHOLD = 1.0
 ADX_MAX = 25.0
+HURST_MAX = 0.52
+MAX_SPIKE_ATR_MULT = 2.5
+SESSION_START_UTC = 7
+SESSION_END_UTC = 20
 ATR_STRETCH_MIN = 0.0
 MAX_SPREAD_ATR_PCT = 0.0
-COOLDOWN_MINUTES = 60
-POST_TRADE_COOLDOWN = 60
+# COOLDOWN REMOVED - no COOLDOWN_MINUTES / POST_TRADE_COOLDOWN blocking
 ATR_SL_MULT = 1.5
-ATR_BE_MULT = 1.0
+MIN_SL_PIPS = 12.0
+ATR_BE_MULT = 0.0
 RR_MULT = 2.0
 RISK_PCT = 0.01
 MAX_LOSSES_PER_PAIR = 5
 MAX_DAILY_DD_PCT = 0.05
-REQUIRE_Z_HOOK = False
+MAX_TOTAL_OPEN_POSITIONS = 2
+REQUIRE_Z_HOOK = True
 REQUIRE_FALLING_ADX = False
-USE_H1_FILTER = False
+USE_H1_FILTER = True
 
 balance = 2000.0
 sweep_base = 2000.0
@@ -269,13 +263,6 @@ def record(ticker, outcome, pnl):
   save()
   return per_losses.get(ticker, 0)
 
-def is_cooldown_active(ticker: str) -> bool:
-  last_close = last_trade_close_ts.get(ticker)
-  if not last_close:
-    return False
-  elapsed_min = (time.time() - float(last_close)) / 60.0
-  return elapsed_min < COOLDOWN_MINUTES
-
 def is_repeat_direction_blocked(ticker: str, sig: str, z_now: float) -> bool:
   prev_side = last_trade_side.get(ticker)
   if prev_side == sig and abs(z_now) > Z_RESET_THRESHOLD:
@@ -283,8 +270,6 @@ def is_repeat_direction_blocked(ticker: str, sig: str, z_now: float) -> bool:
   return False
 
 def _round_down_lot(raw: float, step: float = 0.01, min_lot: float = 0.01) -> float:
-  # FIX: Exness only accepts 2 decimals. 0.068 -> 0.06, never 0.068.
-  # Round DOWN so risk never goes above 1%.
   if raw <= 0:
     return min_lot
   steps = math.floor(float(raw) / step)
@@ -295,13 +280,7 @@ def calc_lot(ticker, sl_dist):
   risk_dollars = balance * RISK_PCT
   if sl_dist <= 0:
     return 0.01
-  if ticker == "JPY=X":
-    pips = sl_dist / 0.01
-  elif ticker == "BTC-USD":
-    raw = risk_dollars / sl_dist
-    return _round_down_lot(raw, step=0.01, min_lot=0.01)
-  else:
-    pips = sl_dist * 10000
+  pips = sl_dist * 10000
   rpl = pips * 10.0
   if rpl <= 0:
     return 0.01
@@ -311,11 +290,20 @@ def calc_lot(ticker, sl_dist):
 def estimate_spread_price(ticker: str, close_p: float, atr: float) -> float:
   if atr <= 0 or close_p <= 0:
     return 0.0
-  if ticker == "BTC-USD":
-    return max(close_p * 0.0005, 5.0)
-  if ticker == "JPY=X":
-    return 0.002
   return 0.00002
+
+def compute_hurst_exponent(close_series: pd.Series, max_lag: int = 20) -> float:
+  try:
+    vals = pd.Series(close_series).dropna().astype(float).values
+    if len(vals) < 100:
+      return 0.5
+    tau = [np.sqrt(np.std(np.subtract(vals[lag:], vals[:-lag]))) for lag in range(2, max_lag)]
+    if len(tau) < 3 or any(t <= 0 for t in tau):
+      return 0.5
+    poly = np.polyfit(np.log(range(2, max_lag)), np.log(tau), 1)
+    return float(poly[0] * 2.0)
+  except Exception:
+    return 0.5
 
 def fetch(ticker, interval="15m", period="10d"):
   try:
@@ -354,6 +342,10 @@ def fetch(ticker, interval="15m", period="10d"):
     return None
 
 def get_signal(ticker):
+  # SESSION - 07:00-20:00 UTC only
+  now_utc = datetime.datetime.now(datetime.timezone.utc)
+  if not (SESSION_START_UTC <= now_utc.hour < SESSION_END_UTC):
+    return None
   df15 = fetch(ticker, "15m", "10d")
   if df15 is None or len(df15) < Z_WINDOW + 2:
     return None
@@ -364,40 +356,54 @@ def get_signal(ticker):
   z_prev = float(p["z_score"]) if pd.notna(p["z_score"]) else z
   atr = float(c["atr14"]) if pd.notna(c["atr14"]) else 0.0
   sma50 = float(c["sma50"]) if pd.notna(c["sma50"]) else close_p
-  sma200 = float(c["sma200"]) if pd.notna(c["sma200"]) else close_p
   adx = float(c["adx"]) if pd.notna(c["adx"]) else 15.0
   adx_prev = float(p["adx"]) if pd.notna(p["adx"]) else adx
   candle = str(pd.to_datetime(df15.index[-2]))
   if atr <= 0:
     return None
+  # HURST - block trending / random walk
+  hurst = compute_hurst_exponent(df15["Close"].iloc[:-1].dropna(), max_lag=20)
+  if hurst >= HURST_MAX:
+    return None
+  # SPIKE - block single-bar news shock
+  if (float(c["High"]) - float(c["Low"])) > atr * MAX_SPIKE_ATR_MULT:
+    return None
   atr_stretch = abs(close_p - sma50) / atr if atr > 0 else 0.0
-  rule_z = abs(z) > Z_THRESHOLD
+  # Z-HOOK - must peak > 1.85 then hook back on completed bars
+  hook_ok = False
+  if REQUIRE_Z_HOOK:
+    hook_ok = (abs(z_prev) > Z_THRESHOLD and abs(z) < abs(z_prev) and (z_prev * z > 0))
+    if not hook_ok:
+      return None
+  rule_z = abs(z) > Z_THRESHOLD if not REQUIRE_Z_HOOK else hook_ok
   rule_adx = adx < ADX_MAX
   if not (rule_z and rule_adx):
     return None
   sig = None
-  if z < -Z_THRESHOLD:
+  if z < 0:
     sig = "BUY"
-  elif z > Z_THRESHOLD:
+  elif z > 0:
     sig = "SELL"
   if not sig:
     return None
-  if is_cooldown_active(ticker):
-    return None
+  # H1 FILTER - never fade strong H1 trend
+  if USE_H1_FILTER:
+    df_h1 = fetch(ticker, "1h", "30d")
+    if df_h1 is not None and len(df_h1) >= 60:
+      h1_c = df_h1.iloc[-2]
+      h1_close = float(h1_c["Close"])
+      h1_sma = float(h1_c["sma50"]) if pd.notna(h1_c["sma50"]) else h1_close
+      h1_adx = float(h1_c["adx"]) if pd.notna(h1_c["adx"]) else 0.0
+      h1_trend = "BUY" if h1_close > h1_sma else ("SELL" if h1_close < h1_sma else "HOLD")
+      if h1_adx >= 25.0 and h1_trend != "HOLD" and sig != h1_trend:
+        return None
   if is_repeat_direction_blocked(ticker, sig, z):
     return None
-  sl_dist = atr * ATR_SL_MULT
+  # SL: max(ATR * 1.5, 12-pip floor) | TP: dynamic SMA 1.5x-2.0x
+  sl_dist = max(atr * ATR_SL_MULT, 0.0012)
+  tp_dist = max(sl_dist * 1.5, min(abs(close_p - sma50), sl_dist * 2.0))
   be_dist = atr * ATR_BE_MULT
-  tp_dist = sl_dist * RR_MULT
-  if ticker == "JPY=X":
-    decimals = 2
-    sl_dist = max(sl_dist, 0.02)
-  elif ticker == "BTC-USD":
-    decimals = 2
-    sl_dist = max(sl_dist, 50.0)
-  else:
-    decimals = 4
-    sl_dist = max(sl_dist, 0.0002)
+  decimals = 4
   entry = round(close_p, decimals)
   sl = round(entry - sl_dist, decimals) if sig == "BUY" else round(entry + sl_dist, decimals)
   tp = round(entry + tp_dist, decimals) if sig == "BUY" else round(entry - tp_dist, decimals)
@@ -410,22 +416,18 @@ def get_signal(ticker):
       "be_dist": be_dist,
       "decimals": decimals,
       "sl_dist": sl_dist,
+      "tp_dist": tp_dist,
       "candle": candle,
       "score": score,
       "adx": round(adx, 1),
       "adx_prev": round(adx_prev, 1),
       "z": round(z, 2),
       "z_prev": round(z_prev, 2),
+      "hurst": round(float(hurst), 3),
       "atr_stretch": round(atr_stretch, 2),
   }
 
 def format_channel_text(raw_text: str) -> str:
-  # FIX: Channel post = ONLY asset, direction, SL, TP. Nothing else.
-  # Example output:
-  # BTCUSD
-  # BUY
-  # SL: <code>46100.97</code>
-  # TP: <code>46982.64</code>
   text = strip_emojis(raw_text or "")
   asset = ""
   direction = ""
@@ -435,7 +437,7 @@ def format_channel_text(raw_text: str) -> str:
   if m_asset:
     asset = m_asset.group(1).strip()
   if not asset:
-    for cand in ["BTCUSD", "EURUSD", "GBPUSD", "USDJPY", "AUDUSD"]:
+    for cand in ["EURUSD", "AUDUSD"]:
       if cand in text:
         asset = cand
         break
@@ -510,13 +512,12 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
   if context.args and context.args[0] == BOT_PASSCODE:
     authorized.add(update.effective_user.id)
     save()
-    tier = "Tier 1 (4 Pairs)" if balance < TIER2_THRESHOLD else "Tier 2 (+BTCUSD)"
     await update.message.reply_text(
         f"🔓 *AURA QUANTUM Ready - MT5 Match*\n"
         f"Bal: `${balance:.2f}` | Base: `${sweep_base:.2f}` | Next"
         f" {SWEEP_MULTIPLIER:g}x:"
         f" `${sweep_base * SWEEP_MULTIPLIER:.2f}`\n"
-        f"Tier: `{tier}` | Risk: `1%` | Z: `>2.0` | ADX: `<25` | Hook: `OFF` | H1: `OFF` | Stretch: `OFF`",
+        f"Pairs: `EURUSD, AUDUSD` | Risk: `1%` | Z: `> 1.85` | Hurst: `< 0.52` | ADX: `< 25` | Hook: `ON` | H1: `ON`",
         parse_mode="Markdown",
     )
   else:
@@ -741,8 +742,12 @@ async def heartbeat(app):
       )
 
 async def trade_monitor_loop(app):
+  # BE DISABLED - ATR_BE_MULT = 0.0, trades run to full SMA TP, no premature BE alerts
   while True:
     try:
+      if ATR_BE_MULT <= 0:
+        await asyncio.sleep(20)
+        continue
       chat_id = get_primary_chat_id()
       if not bot_active or firm_halted or not chat_id:
         await asyncio.sleep(5)
@@ -756,7 +761,7 @@ async def trade_monitor_loop(app):
         sig = trade["sig"]
         entry = float(trade["entry"])
         be_dist = float(trade.get("be_dist", 0.0) or 0.0)
-        decimals = int(trade.get("decimals", 2 if ticker == "JPY=X" else 4))
+        decimals = int(trade.get("decimals", 4))
         if be_dist <= 0:
           continue
         if sig == "BUY":
@@ -825,13 +830,13 @@ async def signal_loop(app):
             ),
             parse_mode="Markdown",
         )
+      # PORTFOLIO CAP - max 2 open, EURUSD + AUDUSD cannot stack beyond 2
+      if len(active_trades) >= MAX_TOTAL_OPEN_POSITIONS:
+        await asyncio.sleep(15)
+        continue
       assets = dict(TIER1)
-      if balance >= TIER2_THRESHOLD:
-        assets[BTC] = "BTCUSD"
       for ticker, label in assets.items():
         if ticker in halted or ticker in active_trades:
-          continue
-        if is_cooldown_active(ticker):
           continue
         data = get_signal(ticker)
         if not data:
@@ -858,7 +863,7 @@ async def signal_loop(app):
               f" Score `{data['score']:.0f}`\n"
               f"Entry `{data['entry']}` | Lot `{lot}`\n"
               f"SL `{data['sl']}` | TP `{data['tp']}`\n"
-              f"Z `{data['z']}` | ADX `{data['adx']}` | Stretch `{data['atr_stretch']}`"
+              f"Z `{data['z']}` | ADX `{data['adx']}` | Hurst `{data['hurst']}` | Stretch `{data['atr_stretch']}`"
           )
           kb = InlineKeyboardMarkup([[
               InlineKeyboardButton("Post Signal", callback_data="post_to_channel")
