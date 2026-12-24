@@ -383,6 +383,14 @@ def get_signal(ticker):
   atr = float(c["atr14"])
   if atr <= 0:
     return None
+  # --- Spread-to-ATR Guard (matches MT5: block if spread > 25% of ATR) ---
+  close_p = float(c["Close"])
+  if ticker == "BTC-USD":
+    est_spread = max(close_p * 0.0004, 15.0)
+  else:
+    est_spread = 0.00015
+  if atr > 0 and (est_spread / atr) > 0.25:
+    return None
   rsi14 = float(c["rsi14"])
   candle = str(pd.to_datetime(df15.index[-2]))
   sig = None
@@ -392,7 +400,6 @@ def get_signal(ticker):
     sig = "SELL"
   if not sig:
     return None
-  close_p = float(c["Close"])
   min_floor = 50.0 if ticker == "BTC-USD" else 0.0012
   sl_dist = max(atr * ATR_SL_MULT, min_floor)
   tp_dist = sl_dist * RR_MULT
@@ -649,40 +656,76 @@ async def heartbeat(app):
 async def trade_monitor_loop(app):
   while True:
     try:
-      if ATR_BE_MULT <= 0:
-        await asyncio.sleep(20)
-        continue
       chat_id = get_primary_chat_id()
-      if not bot_active or firm_halted or not chat_id:
-        await asyncio.sleep(5)
-        continue
-      changed = False
-      for ticker, trade in list(active_trades.items()):
-        df = fetch(ticker, interval="15m", period="1d")
-        if df is None or df.empty:
-          continue
-        current_price = float(df.iloc[-1]["Close"])
-        sig = trade["sig"]
-        entry = float(trade["entry"])
-        be_dist = float(trade.get("be_dist", 0.0) or 0.0)
-        decimals = int(trade.get("decimals", 5))
-        if be_dist <= 0:
-          continue
-        if sig == "BUY" and not trade.get("be_alerted") and (current_price - entry) >= be_dist:
-          trade["be_alerted"] = True
-          trade["current_sl"] = entry
-          changed = True
-          await app.bot.send_message(chat_id=chat_id, text=f"🛡 *AURA QUANTUM — {trade['label']}* Move SL to breakeven `{entry:.{decimals}f}`.", parse_mode="Markdown")
-        elif sig == "SELL" and not trade.get("be_alerted") and (entry - current_price) >= be_dist:
-          trade["be_alerted"] = True
-          trade["current_sl"] = entry
-          changed = True
-          await app.bot.send_message(chat_id=chat_id, text=f"🛡 *AURA QUANTUM — {trade['label']}* Move SL to breakeven `{entry:.{decimals}f}`.", parse_mode="Markdown")
-      if changed:
-        save()
+      if active_trades and chat_id:
+        changed = False
+        for ticker, trade in list(active_trades.items()):
+          df = fetch(ticker, interval="15m", period="1d")
+          if df is None or df.empty:
+            continue
+          bar_high = float(df.iloc[-1]["High"])
+          bar_low = float(df.iloc[-1]["Low"])
+          current_price = float(df.iloc[-1]["Close"])
+          sig = str(trade.get("sig", "")).upper()
+          label = trade.get("label", MAP_REV.get(ticker, ticker))
+          # --- Automatic TP / SL Hit Detection (runs even if ATR_BE_MULT = 0.0) ---
+          outcome = None
+          pnl = 0.0
+          if sig == "BUY":
+            if bar_low <= float(trade["current_sl"]):
+              outcome = "LOSS"
+              pnl = -round(balance * RISK_PCT, 2)
+            elif bar_high >= float(trade["tp"]):
+              outcome = "WIN"
+              pnl = round(balance * RISK_PCT * RR_MULT, 2)
+          elif sig == "SELL":
+            if bar_high >= float(trade["current_sl"]):
+              outcome = "LOSS"
+              pnl = -round(balance * RISK_PCT, 2)
+            elif bar_low <= float(trade["tp"]):
+              outcome = "WIN"
+              pnl = round(balance * RISK_PCT * RR_MULT, 2)
+          if outcome is not None:
+            record(ticker, outcome, pnl)
+            if ticker in active_trades:
+              del active_trades[ticker]
+            history.append({"ticker": ticker, "outcome": outcome, "pnl": pnl, "account_type": account_type, "ts": datetime.datetime.now(datetime.timezone.utc).isoformat()})
+            save()
+            msg = f"🏁 AURA QUANTUM — {label} {outcome} ({fmt_money_signed(pnl)}) | Bal: {fmt_money(balance)}"
+            if ticker in halted:
+              msg += f"\n🛑 {label} halted ({MAX_LOSSES_PER_PAIR} losses)."
+            if firm_halted:
+              msg += f"\n🛑 {firm_reason}."
+            alert = get_sweep_alert()
+            if alert:
+              target, sweep_amt, retain_amt = alert
+              suffix = "c" if account_type == "CENT" else ""
+              msg += f"\n💎 {SWEEP_MULTIPLIER:g}X TARGET {fmt_money(target)} HIT — Sweep {fmt_money(sweep_amt)}, retain {fmt_money(retain_amt)}. Run /sweep {sweep_amt:.2f}{suffix}."
+            if check_standard_milestone():
+              msg += f"\n🏆 {fmt_money(STANDARD_TARGET)} MILESTONE REACHED"
+            await app.bot.send_message(chat_id=chat_id, text=msg)
+            continue
+          # --- Breakeven (only if enabled) ---
+          if ATR_BE_MULT > 0 and bot_active and not firm_halted:
+            entry = float(trade["entry"])
+            be_dist = float(trade.get("be_dist", 0.0) or 0.0)
+            decimals = int(trade.get("decimals", 5))
+            if be_dist > 0:
+              if sig == "BUY" and not trade.get("be_alerted") and (current_price - entry) >= be_dist:
+                trade["be_alerted"] = True
+                trade["current_sl"] = entry
+                changed = True
+                await app.bot.send_message(chat_id=chat_id, text=f"🛡 *AURA QUANTUM — {label}* Move SL to breakeven `{entry:.{decimals}f}`.", parse_mode="Markdown")
+              elif sig == "SELL" and not trade.get("be_alerted") and (entry - current_price) >= be_dist:
+                trade["be_alerted"] = True
+                trade["current_sl"] = entry
+                changed = True
+                await app.bot.send_message(chat_id=chat_id, text=f"🛡 *AURA QUANTUM — {label}* Move SL to breakeven `{entry:.{decimals}f}`.", parse_mode="Markdown")
+        if changed:
+          save()
     except Exception as e:
       logging.error(f"Monitor error: {e}")
-    await asyncio.sleep(20)
+    await asyncio.sleep(30)
 
 async def signal_loop(app):
   while True:
