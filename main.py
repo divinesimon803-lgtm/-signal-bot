@@ -1,5 +1,6 @@
 import asyncio
 import datetime
+import io
 import json
 import logging
 import math
@@ -25,6 +26,11 @@ from telegram.ext import (
 from telegram.request import HTTPXRequest
 import yfinance as yf
 
+try:
+  from PIL import Image, ImageDraw, ImageFont
+except Exception:
+  Image = None
+
 logging.basicConfig(
     format="%(asctime)s - %(levelname)s - %(message)s", level=logging.INFO
 )
@@ -33,6 +39,8 @@ TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 BOT_PASSCODE = os.getenv("BOT_PASSCODE")
 TELEGRAM_CHANNEL_ID = os.getenv("TELEGRAM_CHANNEL_ID", TELEGRAM_CHAT_ID)
+BUY_CHART_URL = os.getenv("BUY_CHART_URL", "").strip()
+SELL_CHART_URL = os.getenv("SELL_CHART_URL", "").strip()
 
 if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID or not BOT_PASSCODE:
   logging.warning(
@@ -481,6 +489,57 @@ def get_signal(ticker):
   }
 
 
+def build_side_chart_image(direction: str) -> bytes | None:
+  if Image is None:
+    return None
+  side = direction.upper()
+  is_buy = side == "BUY"
+  w, h = 900, 420
+  img = Image.new("RGB", (w, h), (15, 19, 26))
+  draw = ImageDraw.Draw(img)
+
+  for x in range(60, w - 40, 90):
+    draw.line([(x, 40), (x, h - 50)], fill=(32, 39, 52), width=1)
+  for y in range(50, h - 40, 60):
+    draw.line([(60, y), (w - 40, y)], fill=(32, 39, 52), width=1)
+
+  accent = (34, 197, 94) if is_buy else (239, 68, 68)
+  pts = (
+      [
+          (90, 320),
+          (190, 290),
+          (270, 315),
+          (390, 235),
+          (490, 255),
+          (620, 155),
+          (730, 175),
+          (830, 95),
+      ]
+      if is_buy
+      else [
+          (90, 105),
+          (190, 135),
+          (270, 110),
+          (390, 195),
+          (490, 175),
+          (620, 275),
+          (730, 255),
+          (830, 335),
+      ]
+  )
+  draw.line(pts, fill=accent, width=6)
+
+  badge_box = [60, 28, 220, 76]
+  draw.rounded_rectangle(badge_box, radius=10, fill=accent)
+  font = ImageFont.load_default()
+  draw.text((86, 44), f"[{side}]", fill=(255, 255, 255), font=font)
+  draw.text((240, 44), "STRUCTURE SETUP", fill=(203, 213, 225), font=font)
+
+  buf = io.BytesIO()
+  img.save(buf, format="PNG")
+  return buf.getvalue()
+
+
 def format_channel_text(raw_text: str) -> str:
   text = strip_emojis(raw_text or "")
   asset = ""
@@ -489,7 +548,9 @@ def format_channel_text(raw_text: str) -> str:
   sl_val = ""
   tp_val = ""
 
-  m_asset = re.search(r"(?:AURA QUANTUM|DIVINE TRADES)\s*[—\-]\s*([A-Z]{6,7})", text)
+  m_asset = re.search(
+      r"(?:AURA QUANTUM|DIVINE TRADES)\s*[—\-]\s*([A-Z]{6,7})", text
+  )
   if m_asset:
     asset = m_asset.group(1).strip()
   if not asset:
@@ -518,7 +579,8 @@ def format_channel_text(raw_text: str) -> str:
     return ""
 
   return (
-      f"<b>DIVINE TRADES — {asset} ({direction})</b>\n"
+      f"[{direction}]\n"
+      f"{asset}\n"
       f"Entry — <code>{entry_val}</code>\n"
       f"SL — <code>{sl_val}</code>\n"
       f"TP — <code>{tp_val}</code>\n\n"
@@ -531,55 +593,25 @@ def generate_mentor_draft(event_type: str, context: dict | None = None) -> str:
   et = (event_type or "").lower().strip()
 
   if et == "session_open":
-    return (
-        "<b>DIVINE TRADES</b>\n"
-        "Session open. 1% max risk, 1:2 R:R, wait for clean pullback + break."
-    )
-
-  if et == "signal_posted":
-    asset = ctx.get("asset", "PAIR")
-    side = ctx.get("side", "SETUP")
-    return (
-        "<b>DIVINE TRADES</b>\n"
-        f"{asset} {side} aligns with the 1H EMA trend. "
-        "M15 pullback + breakout confirmed."
-    )
+    return "Session open. 1% max risk, 1:2 R:R, wait for confirmation."
 
   if et == "trade_closed":
     asset = ctx.get("asset", "PAIR")
     outcome = str(ctx.get("outcome", "")).upper()
     if outcome in ("WIN", "TP"):
-      return (
-          "<b>DIVINE TRADES</b>\n"
-          f"{asset} hit TP. Good execution—no over-sizing next."
-      )
-    return (
-        "<b>DIVINE TRADES</b>\n"
-        f"{asset} hit SL. Losses are normal—zero revenge trades."
-    )
+      return f"{asset} TP hit. Keep sizing steady."
+    return f"{asset} SL hit. Cut emotion, no revenge trades."
 
   if et in ("quiet_day", "choppy", "patience"):
-    return (
-        "<b>DIVINE TRADES</b>\n"
-        "Choppy/quiet tape. No setup means cash is a position."
-    )
+    return "Choppy session. No forced entries."
 
   if et in ("loss", "drawdown"):
-    return (
-        "<b>DIVINE TRADES</b>\n"
-        "Take a loss, keep the risk. Cut lot size if tilted."
-    )
+    return "Protect capital first. Reduce size if tilted."
 
   if et == "weekend":
-    return (
-        "<b>DIVINE TRADES</b>\n"
-        "Markets closed. Review charts, log mistakes, rest."
-    )
+    return "Market closed. Review levels and rest."
 
-  return (
-      "<b>DIVINE TRADES</b>\n"
-      "Stick to 1% risk, 1:2 R:R, and skip late entries."
-  )
+  return "Stick to 1% risk and skip late entries."
 
 
 async def send_mentor_prompt(app, event_type: str, context: dict | None = None):
@@ -600,18 +632,28 @@ async def send_mentor_prompt(app, event_type: str, context: dict | None = None):
   )
 
 
-async def expire_channel_signal(bot, chat_id, message_id: int, base_html: str):
+async def expire_channel_signal(
+    bot, chat_id, message_id: int, base_html: str, is_photo: bool = False
+):
   await asyncio.sleep(900)
   try:
     expired_html = base_html.replace(
         "[expires within 15 minutes]", "[EXPIRED — DO NOT ENTER LATE]"
     )
-    await bot.edit_message_text(
-        chat_id=chat_id,
-        message_id=message_id,
-        text=expired_html,
-        parse_mode=ParseMode.HTML,
-    )
+    if is_photo:
+      await bot.edit_message_caption(
+          chat_id=chat_id,
+          message_id=message_id,
+          caption=expired_html,
+          parse_mode=ParseMode.HTML,
+      )
+    else:
+      await bot.edit_message_text(
+          chat_id=chat_id,
+          message_id=message_id,
+          text=expired_html,
+          parse_mode=ParseMode.HTML,
+      )
   except Exception as e:
     logging.error(f"Signal expiry error: {e}")
 
@@ -689,21 +731,45 @@ async def btn_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not channel_msg:
       await q.message.reply_text("Could not parse signal.", parse_mode="Markdown")
       return
-    sent = await context.bot.send_message(
-        chat_id=TELEGRAM_CHANNEL_ID, text=channel_msg, parse_mode=ParseMode.HTML
-    )
+
+    m = re.search(r"^\[(BUY|SELL)\]", channel_msg)
+    side = m.group(1) if m else "BUY"
+    chart_url = BUY_CHART_URL if side == "BUY" else SELL_CHART_URL
+    img_bytes = build_side_chart_image(side)
+
+    if chart_url:
+      sent = await context.bot.send_photo(
+          chat_id=TELEGRAM_CHANNEL_ID,
+          photo=chart_url,
+          caption=channel_msg,
+          parse_mode=ParseMode.HTML,
+      )
+      is_photo = True
+    elif img_bytes:
+      sent = await context.bot.send_photo(
+          chat_id=TELEGRAM_CHANNEL_ID,
+          photo=io.BytesIO(img_bytes),
+          caption=channel_msg,
+          parse_mode=ParseMode.HTML,
+      )
+      is_photo = True
+    else:
+      sent = await context.bot.send_message(
+          chat_id=TELEGRAM_CHANNEL_ID, text=channel_msg, parse_mode=ParseMode.HTML
+      )
+      is_photo = False
+
     asyncio.create_task(
-        expire_channel_signal(context.bot, TELEGRAM_CHANNEL_ID, sent.message_id, channel_msg)
+        expire_channel_signal(
+            context.bot,
+            TELEGRAM_CHANNEL_ID,
+            sent.message_id,
+            channel_msg,
+            is_photo=is_photo,
+        )
     )
     await q.edit_message_reply_markup(reply_markup=None)
     await q.message.reply_text("Posted (15m expiry set).", parse_mode="Markdown")
-
-    m = re.search(r"DIVINE TRADES — ([A-Z0-9]+) \((BUY|SELL)\)", channel_msg)
-    asset = m.group(1) if m else "PAIR"
-    side = m.group(2) if m else "SETUP"
-    await send_mentor_prompt(
-        context.application, "signal_posted", {"asset": asset, "side": side}
-    )
 
   elif q.data and q.data.startswith("post_mentor:"):
     draft_id = q.data.split(":", 1)[1]
