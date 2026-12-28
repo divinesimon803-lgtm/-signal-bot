@@ -49,16 +49,16 @@ if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID or not BOT_PASSCODE:
   )
 
 TIER1 = {
-    "EURUSD=X": "EURUSD",
-    "GBPUSD=X": "GBPUSD",
-    "AUDUSD=X": "AUDUSD",
     "BTC-USD": "BTCUSD",
+    "GBPUSD=X": "GBPUSD",
+    "EURUSD=X": "EURUSD",
+    "GBPJPY=X": "GBPJPY",
 }
 MAP = {
-    "EURUSD": "EURUSD=X",
-    "GBPUSD": "GBPUSD=X",
-    "AUDUSD": "AUDUSD=X",
     "BTCUSD": "BTC-USD",
+    "GBPUSD": "GBPUSD=X",
+    "EURUSD": "EURUSD=X",
+    "GBPJPY": "GBPJPY=X",
 }
 MAP_REV = {v: k for k, v in MAP.items()}
 
@@ -67,6 +67,7 @@ SWEEP_MULTIPLIER = 1.5
 SWEEP_SHARE = 0.5
 SESSION_START_UTC = 7
 SESSION_END_UTC = 20
+H1_ADX_MIN = 22.0
 ATR_SL_MULT = 1.5
 MIN_SL_PIPS = 12.0
 ATR_BE_MULT = 0.0
@@ -343,12 +344,20 @@ def _round_down_lot(raw: float, step: float = 0.01, min_lot: float = 0.01) -> fl
   return max(out, min_lot)
 
 
-def calc_lot(ticker, sl_dist):
+def calc_lot(ticker, sl_dist, entry_price: float = 0.0):
   risk_units = balance * RISK_PCT
   if sl_dist <= 0:
     return 0.01
   if ticker == "BTC-USD":
     raw = risk_units / sl_dist
+    return _round_down_lot(raw, step=0.01, min_lot=0.01)
+  if str(ticker).upper().endswith("JPY=X"):
+    pips = sl_dist * 100.0
+    usd_per_pip_per_lot = 1000.0 / max(1.0, float(entry_price or 150.0))
+    rpl = pips * usd_per_pip_per_lot
+    if rpl <= 0:
+      return 0.01
+    raw = risk_units / rpl
     return _round_down_lot(raw, step=0.01, min_lot=0.01)
   pips = sl_dist * 10000
   rpl = pips * 10.0
@@ -356,6 +365,46 @@ def calc_lot(ticker, sl_dist):
     return 0.01
   raw = risk_units / rpl
   return _round_down_lot(raw, step=0.01, min_lot=0.01)
+
+
+def compute_adx14(df: pd.DataFrame, period: int = 14) -> pd.Series:
+  try:
+    high = df["High"].astype(float)
+    low = df["Low"].astype(float)
+    close = df["Close"].astype(float)
+    up = high.diff()
+    down = -low.diff()
+    plus_dm = np.where((up > down) & (up > 0), up, 0.0)
+    minus_dm = np.where((down > up) & (down > 0), down, 0.0)
+    tr = pd.concat(
+        [
+            (high - low).abs(),
+            (high - close.shift(1)).abs(),
+            (low - close.shift(1)).abs(),
+        ],
+        axis=1,
+    ).max(axis=1)
+    atr = tr.ewm(alpha=1.0 / max(1, period), adjust=False).mean()
+    plus_di = (
+        100.0
+        * pd.Series(plus_dm, index=df.index)
+        .ewm(alpha=1.0 / max(1, period), adjust=False)
+        .mean()
+        / atr.replace(0, np.nan)
+    )
+    minus_di = (
+        100.0
+        * pd.Series(minus_dm, index=df.index)
+        .ewm(alpha=1.0 / max(1, period), adjust=False)
+        .mean()
+        / atr.replace(0, np.nan)
+    )
+    dx = (
+        (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan)
+    ) * 100.0
+    return dx.ewm(alpha=1.0 / max(1, period), adjust=False).mean().fillna(0.0)
+  except Exception:
+    return pd.Series(0.0, index=df.index)
 
 
 def fetch(ticker, interval="15m", period="15d"):
@@ -380,6 +429,7 @@ def fetch(ticker, interval="15m", period="15d"):
     df["atr14"] = ta.volatility.average_true_range(high, low, close, window=14)
     df["ema50"] = close.ewm(span=50, adjust=False).mean()
     df["ema200"] = close.ewm(span=200, adjust=False).mean()
+    df["adx14"] = compute_adx14(df, period=14)
     delta = close.diff()
     gain = delta.clip(lower=0)
     loss = -delta.clip(upper=0)
@@ -398,6 +448,7 @@ def get_signal(ticker):
   if daily_entries.get(ticker, 0) >= MAX_ENTRIES_PER_PAIR_PER_DAY:
     return None
   now_utc = datetime.datetime.now(datetime.timezone.utc)
+  is_jpy = str(ticker).upper().endswith("JPY=X")
   if ticker != "BTC-USD" and not (
       SESSION_START_UTC <= now_utc.hour < SESSION_END_UTC
   ):
@@ -413,7 +464,11 @@ def get_signal(ticker):
       pd.isna(h1_c["Close"])
       or pd.isna(h1_c["ema50"])
       or pd.isna(h1_c["ema200"])
+      or pd.isna(h1_c["adx14"])
   ):
+    return None
+  h1_adx = float(h1_c["adx14"])
+  if h1_adx < H1_ADX_MIN:
     return None
   if float(h1_c["Close"]) > float(h1_c["ema200"]) and float(
       h1_c["ema50"]
@@ -458,11 +513,11 @@ def get_signal(ticker):
   if not sig:
     return None
   close_p = float(c["Close"])
-  min_floor = 50.0 if ticker == "BTC-USD" else 0.0012
+  min_floor = 50.0 if ticker == "BTC-USD" else (0.12 if is_jpy else 0.0012)
   sl_dist = max(atr * ATR_SL_MULT, min_floor)
   tp_dist = sl_dist * RR_MULT
   be_dist = atr * ATR_BE_MULT
-  decimals = 2 if ticker == "BTC-USD" else 5
+  decimals = 2 if (ticker == "BTC-USD" or is_jpy) else 5
   entry = round(close_p, decimals)
   sl = (
       round(entry - sl_dist, decimals)
@@ -486,6 +541,7 @@ def get_signal(ticker):
       "candle": candle,
       "rsi": round(rsi14, 1),
       "h1_trend": h1_trend,
+      "h1_adx": round(h1_adx, 1),
   }
 
 
@@ -554,7 +610,7 @@ def format_channel_text(raw_text: str) -> str:
   if m_asset:
     asset = m_asset.group(1).strip()
   if not asset:
-    for cand in ["EURUSD", "GBPUSD", "AUDUSD", "BTCUSD"]:
+    for cand in ["BTCUSD", "GBPUSD", "EURUSD", "GBPJPY"]:
       if cand in text:
         asset = cand
         break
@@ -806,7 +862,7 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         f"🔓 *DIVINE TRADES Ready*\n"
         f"Type: `{account_type}` | Bal: `{fmt_money(balance)}` | Base: `{fmt_money(sweep_base)}` | Next {SWEEP_MULTIPLIER:g}x: `{fmt_money(sweep_base * SWEEP_MULTIPLIER)}`\n"
-        f"Pairs: EURUSD, GBPUSD, AUDUSD, BTCUSD | 1% Risk | 1:2 R:R",
+        f"Pairs: BTCUSD, GBPUSD, EURUSD, GBPJPY | 1% Risk | 1:2 R:R",
         parse_mode="Markdown",
     )
   else:
@@ -971,7 +1027,7 @@ async def clear_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
   if update.effective_user.id not in authorized:
     return
   args = context.args
-  ticker = "EURUSD=X"
+  ticker = "GBPUSD=X"
   try:
     if len(args) >= 3 and args[0].upper() in MAP:
       ticker = MAP[args[0].upper()]
@@ -983,7 +1039,7 @@ async def clear_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
       suffix = "c" if account_type == "CENT" else ""
       await update.message.reply_text(
-          f"Use `/clear EURUSD WIN 20{suffix}` or `/clear BTCUSD LOSS -20{suffix}`",
+          f"Use `/clear GBPUSD WIN 20{suffix}` or `/clear BTCUSD LOSS -20{suffix}`",
           parse_mode="Markdown",
       )
       return
@@ -1142,7 +1198,7 @@ async def signal_loop(app):
           last_trade_side[ticker] = data["sig"]
           last_signal_activity_ts = time.time()
           daily_entries[ticker] = daily_entries.get(ticker, 0) + 1
-          lot = calc_lot(ticker, data["sl_dist"])
+          lot = calc_lot(ticker, data["sl_dist"], entry_price=data["entry"])
           icon = "🟢" if data["sig"] == "BUY" else "🔴"
           active_trades[ticker] = {
               "label": label,
@@ -1159,7 +1215,7 @@ async def signal_loop(app):
               f"⚡ *DIVINE TRADES — {label}* `{data['sig']}` {icon}\n"
               f"Entry `{data['entry']}` | Lot `{lot}` | {account_type} `{fmt_money(balance)}`\n"
               f"SL `{data['sl']}` | TP `{data['tp']}`\n"
-              f"RSI {data['rsi']} | H1 {data['h1_trend']} | R:R 1:2"
+              f"RSI {data['rsi']} | H1 {data['h1_trend']} (ADX {data['h1_adx']}) | R:R 1:2"
           )
           kb = InlineKeyboardMarkup(
               [[InlineKeyboardButton("Post Signal", callback_data="post_to_channel")]]
@@ -1216,3 +1272,4 @@ def main():
 
 if __name__ == "__main__":
   main()
+```[cite: 19]
