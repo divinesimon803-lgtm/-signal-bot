@@ -49,16 +49,14 @@ if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID or not BOT_PASSCODE:
   )
 
 TIER1 = {
-    "BTC-USD": "BTCUSD",
     "GBPUSD=X": "GBPUSD",
     "EURUSD=X": "EURUSD",
-    "GBPJPY=X": "GBPJPY",
+    "BTC-USD": "BTCUSD",
 }
 MAP = {
-    "BTCUSD": "BTC-USD",
     "GBPUSD": "GBPUSD=X",
     "EURUSD": "EURUSD=X",
-    "GBPJPY": "GBPJPY=X",
+    "BTCUSD": "BTC-USD",
 }
 MAP_REV = {v: k for k, v in MAP.items()}
 
@@ -183,18 +181,22 @@ def load():
         standard_alerted = bool(d.get("standard_alerted", False))
         day_start = float(d.get("day_start", balance))
         loaded_losses = d.get("per_losses", {})
-        for k in per_losses:
-          per_losses[k] = int(loaded_losses.get(k, 0))
+        per_losses = {k: int(loaded_losses.get(k, 0)) for k in MAP_REV}
         loaded_entries = d.get("daily_entries", {})
-        for k in daily_entries:
-          daily_entries[k] = int(loaded_entries.get(k, 0))
-        halted = d.get("halted", {})
-        active_trades = d.get("active_trades", {})
+        daily_entries = {k: int(loaded_entries.get(k, 0)) for k in MAP_REV}
+        halted = {k: v for k, v in d.get("halted", {}).items() if k in MAP_REV}
+        active_trades = {
+            k: v for k, v in d.get("active_trades", {}).items() if k in MAP_REV
+        }
         last_trade_close_ts = {
-            k: float(v) for k, v in d.get("last_trade_close_ts", {}).items()
+            k: float(v)
+            for k, v in d.get("last_trade_close_ts", {}).items()
+            if k in MAP_REV
         }
         last_trade_side = {
-            k: str(v).upper() for k, v in d.get("last_trade_side", {}).items()
+            k: str(v).upper()
+            for k, v in d.get("last_trade_side", {}).items()
+            if k in MAP_REV
         }
         authorized = {int(uid) for uid in d.get("authorized", [])}
     except Exception as e:
@@ -610,7 +612,7 @@ def format_channel_text(raw_text: str) -> str:
   if m_asset:
     asset = m_asset.group(1).strip()
   if not asset:
-    for cand in ["BTCUSD", "GBPUSD", "EURUSD", "GBPJPY"]:
+    for cand in ["GBPUSD", "EURUSD", "BTCUSD"]:
       if cand in text:
         asset = cand
         break
@@ -862,7 +864,7 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         f"🔓 *DIVINE TRADES Ready*\n"
         f"Type: `{account_type}` | Bal: `{fmt_money(balance)}` | Base: `{fmt_money(sweep_base)}` | Next {SWEEP_MULTIPLIER:g}x: `{fmt_money(sweep_base * SWEEP_MULTIPLIER)}`\n"
-        f"Pairs: BTCUSD, GBPUSD, EURUSD, GBPJPY | 1% Risk | 1:2 R:R",
+        f"Pairs: GBPUSD, EURUSD, BTCUSD | 1% Risk | 1:2 R:R",
         parse_mode="Markdown",
     )
   else:
