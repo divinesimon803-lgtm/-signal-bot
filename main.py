@@ -63,17 +63,18 @@ MAP_REV = {v: k for k, v in MAP.items()}
 STANDARD_TARGET = 10000.0
 SWEEP_MULTIPLIER = 1.5
 SWEEP_SHARE = 0.5
-SESSION_START_UTC = 7
-SESSION_END_UTC = 20
+SESSION_START_UTC = 0
+SESSION_END_UTC = 24
 H1_ADX_MIN = 22.0
 ATR_SL_MULT = 1.5
 MIN_SL_PIPS = 12.0
 ATR_BE_MULT = 0.0
+FX_RR_MULT = 1.25
 RR_MULT = 2.0
 RISK_PCT = 0.01
 MAX_LOSSES_PER_PAIR = 3
 MAX_ENTRIES_PER_PAIR_PER_DAY = 2
-MAX_TOTAL_OPEN_POSITIONS = 4
+MAX_TOTAL_OPEN_POSITIONS = 3
 MAX_DAILY_DD_PCT = 0.05
 
 balance = 2000.0
@@ -181,22 +182,18 @@ def load():
         standard_alerted = bool(d.get("standard_alerted", False))
         day_start = float(d.get("day_start", balance))
         loaded_losses = d.get("per_losses", {})
-        per_losses = {k: int(loaded_losses.get(k, 0)) for k in MAP_REV}
+        for k in per_losses:
+          per_losses[k] = int(loaded_losses.get(k, 0))
         loaded_entries = d.get("daily_entries", {})
-        daily_entries = {k: int(loaded_entries.get(k, 0)) for k in MAP_REV}
-        halted = {k: v for k, v in d.get("halted", {}).items() if k in MAP_REV}
-        active_trades = {
-            k: v for k, v in d.get("active_trades", {}).items() if k in MAP_REV
-        }
+        for k in daily_entries:
+          daily_entries[k] = int(loaded_entries.get(k, 0))
+        halted = d.get("halted", {})
+        active_trades = d.get("active_trades", {})
         last_trade_close_ts = {
-            k: float(v)
-            for k, v in d.get("last_trade_close_ts", {}).items()
-            if k in MAP_REV
+            k: float(v) for k, v in d.get("last_trade_close_ts", {}).items()
         }
         last_trade_side = {
-            k: str(v).upper()
-            for k, v in d.get("last_trade_side", {}).items()
-            if k in MAP_REV
+            k: str(v).upper() for k, v in d.get("last_trade_side", {}).items()
         }
         authorized = {int(uid) for uid in d.get("authorized", [])}
     except Exception as e:
@@ -450,10 +447,7 @@ def get_signal(ticker):
   if daily_entries.get(ticker, 0) >= MAX_ENTRIES_PER_PAIR_PER_DAY:
     return None
   now_utc = datetime.datetime.now(datetime.timezone.utc)
-  is_jpy = str(ticker).upper().endswith("JPY=X")
-  if ticker != "BTC-USD" and not (
-      SESSION_START_UTC <= now_utc.hour < SESSION_END_UTC
-  ):
+  if ticker != "BTC-USD" and now_utc.weekday() >= 5:
     return None
   df15 = fetch(ticker, "15m", "15d")
   df_h1 = fetch(ticker, "1h", "60d")
@@ -515,11 +509,12 @@ def get_signal(ticker):
   if not sig:
     return None
   close_p = float(c["Close"])
-  min_floor = 50.0 if ticker == "BTC-USD" else (0.12 if is_jpy else 0.0012)
+  min_floor = 50.0 if ticker == "BTC-USD" else 0.0012
   sl_dist = max(atr * ATR_SL_MULT, min_floor)
-  tp_dist = sl_dist * RR_MULT
+  rr_used = RR_MULT if ticker == "BTC-USD" else FX_RR_MULT
+  tp_dist = sl_dist * rr_used
   be_dist = atr * ATR_BE_MULT
-  decimals = 2 if (ticker == "BTC-USD" or is_jpy) else 5
+  decimals = 2 if ticker == "BTC-USD" else 5
   entry = round(close_p, decimals)
   sl = (
       round(entry - sl_dist, decimals)
@@ -540,6 +535,7 @@ def get_signal(ticker):
       "decimals": decimals,
       "sl_dist": sl_dist,
       "tp_dist": tp_dist,
+      "rr": rr_used,
       "candle": candle,
       "rsi": round(rsi14, 1),
       "h1_trend": h1_trend,
@@ -651,7 +647,7 @@ def generate_mentor_draft(event_type: str, context: dict | None = None) -> str:
   et = (event_type or "").lower().strip()
 
   if et == "session_open":
-    return "Session open. 1% max risk, 1:2 R:R, wait for confirmation."
+    return "Session open. 1% max risk, FX 1:1.25 / BTC 1:2 R:R, wait for confirmation."
 
   if et == "trade_closed":
     asset = ctx.get("asset", "PAIR")
@@ -723,7 +719,7 @@ async def join_request_handler(update: Update, context: ContextTypes.DEFAULT_TYP
   user_id = req.from_user.id
   welcome_dm = (
       "Welcome to <b>DIVINE TRADES</b>.\n"
-      "Rule: 1% max risk, 1:2 R:R, no chasing.\n"
+      "Rule: 1% max risk, FX 1:1.25 / BTC 1:2 R:R, no chasing.\n"
       "We do not win every trade—losses are a normal part of trading. "
       "Never risk money you cannot afford to lose, and always use strict position sizing."
   )
@@ -864,7 +860,7 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         f"🔓 *DIVINE TRADES Ready*\n"
         f"Type: `{account_type}` | Bal: `{fmt_money(balance)}` | Base: `{fmt_money(sweep_base)}` | Next {SWEEP_MULTIPLIER:g}x: `{fmt_money(sweep_base * SWEEP_MULTIPLIER)}`\n"
-        f"Pairs: GBPUSD, EURUSD, BTCUSD | 1% Risk | 1:2 R:R",
+        f"Pairs: GBPUSD, EURUSD, BTCUSD | 1% Risk | FX 1:1.25 / BTC 1:2 R:R",
         parse_mode="Markdown",
     )
   else:
@@ -1096,42 +1092,91 @@ async def heartbeat(app):
 async def trade_monitor_loop(app):
   while True:
     try:
-      if ATR_BE_MULT <= 0:
-        await asyncio.sleep(20)
-        continue
       chat_id = get_primary_chat_id()
       if not bot_active or firm_halted or not chat_id:
-        await asyncio.sleep(5)
+        await asyncio.sleep(20)
         continue
       changed = False
       for ticker, trade in list(active_trades.items()):
         df = fetch(ticker, interval="15m", period="1d")
         if df is None or df.empty:
           continue
+        bar_high = float(df.iloc[-1]["High"])
+        bar_low = float(df.iloc[-1]["Low"])
         current_price = float(df.iloc[-1]["Close"])
         sig = trade["sig"]
         entry = float(trade["entry"])
+        tp = float(trade["tp"])
+        current_sl = float(trade["current_sl"])
+        rr = float(trade.get("rr", FX_RR_MULT))
         be_dist = float(trade.get("be_dist", 0.0) or 0.0)
         decimals = int(trade.get("decimals", 5))
-        if be_dist <= 0:
-          continue
-        if (
-            sig == "BUY"
-            and not trade.get("be_alerted")
-            and (current_price - entry) >= be_dist
-        ) or (
-            sig == "SELL"
-            and not trade.get("be_alerted")
-            and (entry - current_price) >= be_dist
-        ):
-          trade["be_alerted"] = True
-          trade["current_sl"] = entry
-          changed = True
-          await app.bot.send_message(
-              chat_id=chat_id,
-              text=f"🛡 *{trade['label']}* Move SL to BE `{entry:.{decimals}f}`.",
-              parse_mode="Markdown",
+        label = trade.get("label", MAP_REV.get(ticker, ticker))
+
+        outcome = None
+        pnl = 0.0
+        if sig == "BUY":
+          if bar_low <= current_sl:
+            outcome = "LOSS"
+            pnl = -round(balance * RISK_PCT, 2)
+          elif bar_high >= tp:
+            outcome = "WIN"
+            pnl = round(balance * RISK_PCT * rr, 2)
+        elif sig == "SELL":
+          if bar_high >= current_sl:
+            outcome = "LOSS"
+            pnl = -round(balance * RISK_PCT, 2)
+          elif bar_low <= tp:
+            outcome = "WIN"
+            pnl = round(balance * RISK_PCT * rr, 2)
+
+        if outcome is not None:
+          cnt = record(ticker, outcome, pnl)
+          del active_trades[ticker]
+          history.append({
+              "ticker": ticker,
+              "outcome": outcome,
+              "pnl": pnl,
+              "account_type": account_type,
+              "auto_closed": True,
+              "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+          })
+          save()
+          changed = False
+          msg = (
+              f"🔒 Auto-closed *{label}* `{outcome}` (`{fmt_money_signed(pnl)}`) | "
+              f"Bal: `{fmt_money(balance)}` | Losses: `{cnt}/{MAX_LOSSES_PER_PAIR}`"
           )
+          if ticker in halted:
+            msg += f"\n🛑 *{label}* halted."
+          if firm_halted:
+            msg += f"\n🛑 *{firm_reason}*."
+          await app.bot.send_message(
+              chat_id=chat_id, text=msg, parse_mode="Markdown"
+          )
+          await send_mentor_prompt(
+              app, "trade_closed", {"asset": label, "outcome": outcome}
+          )
+          continue
+
+        if ATR_BE_MULT > 0 and be_dist > 0:
+          if (
+              sig == "BUY"
+              and not trade.get("be_alerted")
+              and (current_price - entry) >= be_dist
+          ) or (
+              sig == "SELL"
+              and not trade.get("be_alerted")
+              and (entry - current_price) >= be_dist
+          ):
+            trade["be_alerted"] = True
+            trade["current_sl"] = entry
+            changed = True
+            await app.bot.send_message(
+                chat_id=chat_id,
+                text=f"🛡 *{label}* Move SL to BE `{entry:.{decimals}f}`.",
+                parse_mode="Markdown",
+            )
       if changed:
         save()
     except Exception as e:
@@ -1210,6 +1255,7 @@ async def signal_loop(app):
               "current_sl": data["sl"],
               "be_dist": data["be_dist"],
               "decimals": data["decimals"],
+              "rr": data["rr"],
               "be_alerted": False,
           }
           save()
@@ -1217,7 +1263,7 @@ async def signal_loop(app):
               f"⚡ *DIVINE TRADES — {label}* `{data['sig']}` {icon}\n"
               f"Entry `{data['entry']}` | Lot `{lot}` | {account_type} `{fmt_money(balance)}`\n"
               f"SL `{data['sl']}` | TP `{data['tp']}`\n"
-              f"RSI {data['rsi']} | H1 {data['h1_trend']} (ADX {data['h1_adx']}) | R:R 1:2"
+              f"RSI {data['rsi']} | H1 {data['h1_trend']} (ADX {data['h1_adx']}) | R:R 1:{data['rr']:g}"
           )
           kb = InlineKeyboardMarkup(
               [[InlineKeyboardButton("Post Signal", callback_data="post_to_channel")]]
